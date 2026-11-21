@@ -132,6 +132,34 @@ class AccountCreate(BaseModel):
     label: str
     bearer_token: str
 
+class AccountUpdate(BaseModel):
+    label: Optional[str] = None
+    bearer_token: Optional[str] = None
+
+def _normalize_bearer_token(token: str) -> str:
+    cleaned = (token or "").strip()
+    if cleaned.lower().startswith("bearer "):
+        cleaned = cleaned[7:].strip()
+    return cleaned
+
+def _decode_jwt_exp(token: str) -> Optional[str]:
+    """Extract ISO-8601 expiration time from a JWT payload without signature verification."""
+    try:
+        import base64
+        from datetime import datetime, timezone
+        parts = _normalize_bearer_token(token).split(".")
+        if len(parts) < 2:
+            return None
+        payload_b64 = parts[1]
+        padding = "=" * (-len(payload_b64) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(payload_b64 + padding).decode("utf-8"))
+        exp = payload.get("exp")
+        if isinstance(exp, (int, float)):
+            return datetime.fromtimestamp(exp, tz=timezone.utc).isoformat()
+    except Exception:
+        pass
+    return None
+
 class BulkConfigApply(BaseModel):
     device_ids: List[int]
     llm_model: str
@@ -215,11 +243,112 @@ def get_accounts(db: Session = Depends(get_db)):
 
 @app.post("/api/accounts")
 def create_account(acc: AccountCreate, db: Session = Depends(get_db)):
-    new_acc = XiaozhiAccount(label=acc.label, bearer_token=acc.bearer_token)
+    clean_token = _normalize_bearer_token(acc.bearer_token)
+    if not acc.label.strip() or not clean_token:
+        raise HTTPException(status_code=400, detail="Label and bearer_token are required")
+    new_acc = XiaozhiAccount(label=acc.label.strip(), bearer_token=clean_token)
     db.add(new_acc)
     db.commit()
     db.refresh(new_acc)
     return {"success": True, "data": {"id": new_acc.id, "label": new_acc.label}}
+
+@app.put("/api/accounts/{account_id}")
+def update_account(account_id: int, acc_update: AccountUpdate, db: Session = Depends(get_db)):
+    acc = db.scalar(select(XiaozhiAccount).where(XiaozhiAccount.id == account_id))
+    if not acc:
+        raise HTTPException(status_code=404, detail="Account not found")
+
+    if acc_update.label is not None:
+        clean_label = acc_update.label.strip()
+        if not clean_label:
+            raise HTTPException(status_code=400, detail="Label cannot be empty")
+        acc.label = clean_label
+
+    if acc_update.bearer_token is not None:
+        clean_token = _normalize_bearer_token(acc_update.bearer_token)
+        if not clean_token:
+            raise HTTPException(status_code=400, detail="Bearer token cannot be empty")
+        acc.bearer_token = clean_token
+
+    db.commit()
+    db.refresh(acc)
+    return {
+        "success": True,
+        "data": {
+            "id": acc.id,
+            "label": acc.label,
+            "bearer_token": acc.bearer_token,
+            "is_active": acc.is_active,
+        },
+    }
+
+@app.post("/api/accounts/{account_id}/check")
+async def check_account_token(account_id: int, db: Session = Depends(get_db)):
+    acc = db.scalar(select(XiaozhiAccount).where(XiaozhiAccount.id == account_id))
+    if not acc:
+        raise HTTPException(status_code=404, detail="Account not found")
+
+    token = _normalize_bearer_token(acc.bearer_token)
+    if token == "mock" or token.startswith("mock_"):
+        return {
+            "success": True,
+            "valid": True,
+            "status": "mock",
+            "message": f"Tài khoản '{acc.label}' đang dùng Mock Demo Token.",
+            "expires_at": None,
+        }
+
+    expires_at = _decode_jwt_exp(token)
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json",
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
+    }
+
+    try:
+        import httpx
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            res = await client.get(
+                "https://xiaozhi.me/api/agents",
+                params={"page": 1, "pageSize": 1},
+                headers=headers,
+            )
+
+        if res.status_code == 200:
+            return {
+                "success": True,
+                "valid": True,
+                "status": "valid",
+                "status_code": 200,
+                "message": f"Token của '{acc.label}' còn hiệu lực!",
+                "expires_at": expires_at,
+            }
+        elif res.status_code in (401, 403):
+            return {
+                "success": True,
+                "valid": False,
+                "status": "expired",
+                "status_code": res.status_code,
+                "message": f"Token của '{acc.label}' đã hết hạn hoặc không hợp lệ (HTTP {res.status_code}). Vui lòng cập nhật token mới!",
+                "expires_at": expires_at,
+            }
+        else:
+            return {
+                "success": True,
+                "valid": False,
+                "status": "error",
+                "status_code": res.status_code,
+                "message": f"Không thể xác minh token của '{acc.label}' (HTTP {res.status_code}).",
+                "expires_at": expires_at,
+            }
+    except Exception as e:
+        return {
+            "success": True,
+            "valid": False,
+            "status": "error",
+            "message": f"Lỗi kết nối khi kiểm tra token của '{acc.label}': {str(e)}",
+            "expires_at": expires_at,
+        }
 
 @app.delete("/api/accounts/{account_id}")
 def delete_account(account_id: int, db: Session = Depends(get_db)):

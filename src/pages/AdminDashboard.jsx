@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { RefreshCw, Search, Sliders, Cpu, Globe, Volume2, QrCode, CheckCircle, FileText, Trash2, ChevronDown, ChevronUp, Music as MusicIcon, Cloud, BookOpen, AlertCircle, Mic, Sun, Moon, Upload, Plus, Layers, ArrowLeft, Code, ShieldCheck } from 'lucide-react';
+import { RefreshCw, Search, Sliders, Cpu, Globe, Volume2, QrCode, CheckCircle, FileText, Trash2, ChevronDown, ChevronUp, Music as MusicIcon, Cloud, BookOpen, AlertCircle, Mic, Sun, Moon, Upload, Plus, Layers, ArrowLeft, Code, ShieldCheck, Edit2, Check, X } from 'lucide-react';
 
 export default function AdminDashboard() {
   const navigate = useNavigate();
@@ -28,6 +28,10 @@ export default function AdminDashboard() {
   const [accounts, setAccounts] = useState([]);
   const [newAccountLabel, setNewAccountLabel] = useState('');
   const [newAccountToken, setNewAccountToken] = useState('');
+  const [checkingAccounts, setCheckingAccounts] = useState({});
+  const [tokenStatuses, setTokenStatuses] = useState({});
+  const [editingAccount, setEditingAccount] = useState(null);
+  const [updatingAccount, setUpdatingAccount] = useState(false);
 
   // Presets Database State
   const [presets, setPresets] = useState([]);
@@ -440,6 +444,74 @@ export default function AdminDashboard() {
       }
     } catch (err) {
       showNotification('Lỗi xóa tài khoản', 'error');
+    }
+  };
+
+  const handleCheckAccountToken = async (id) => {
+    setCheckingAccounts(prev => ({ ...prev, [id]: true }));
+    try {
+      const res = await fetch(`/api/accounts/${id}/check`, { method: 'POST' });
+      const data = await res.json();
+      if (data.success) {
+        setTokenStatuses(prev => ({
+          ...prev,
+          [id]: {
+            valid: data.valid,
+            status: data.status,
+            message: data.message,
+            expires_at: data.expires_at
+          }
+        }));
+        showNotification(data.message, data.valid ? 'success' : 'error');
+      } else {
+        showNotification(data.detail || 'Không thể kiểm tra token', 'error');
+      }
+    } catch (err) {
+      showNotification('Lỗi kết nối khi kiểm tra token', 'error');
+    } finally {
+      setCheckingAccounts(prev => ({ ...prev, [id]: false }));
+    }
+  };
+
+  const handleStartEditAccount = (acc) => {
+    setEditingAccount({
+      id: acc.id,
+      label: acc.label,
+      bearer_token: acc.bearer_token
+    });
+  };
+
+  const handleUpdateAccount = async (e) => {
+    if (e) e.preventDefault();
+    if (!editingAccount) return;
+    const label = editingAccount.label.trim();
+    const bearer_token = editingAccount.bearer_token.trim();
+    if (!label || !bearer_token) {
+      showNotification('Tên gợi nhớ và Bearer Token không được để trống', 'error');
+      return;
+    }
+
+    setUpdatingAccount(true);
+    const targetId = editingAccount.id;
+    try {
+      const res = await fetch(`/api/accounts/${targetId}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ label, bearer_token })
+      });
+      const data = await res.json();
+      if (res.ok && data.success) {
+        showNotification('Đã cập nhật token tài khoản!');
+        setEditingAccount(null);
+        await fetchAccounts();
+        await handleCheckAccountToken(targetId);
+      } else {
+        showNotification(data.detail || data.message || 'Cập nhật thất bại', 'error');
+      }
+    } catch (err) {
+      showNotification('Lỗi cập nhật tài khoản', 'error');
+    } finally {
+      setUpdatingAccount(false);
     }
   };
 
@@ -949,53 +1021,201 @@ export default function AdminDashboard() {
                 <tr style={{ borderBottom: '1px solid var(--border-color)', color: 'var(--text-secondary)' }}>
                   <th style={{ padding: '16px' }}>Tên gợi nhớ</th>
                   <th style={{ padding: '16px' }}>Bearer Token (Rút gọn)</th>
+                  <th style={{ padding: '16px' }}>Trạng thái</th>
                   <th style={{ padding: '16px', textAlign: 'center' }}>Hành động</th>
                 </tr>
               </thead>
               <tbody>
                 {accounts.length === 0 ? (
                   <tr>
-                    <td colSpan="3" style={{ padding: '32px', textAlign: 'center', color: 'var(--text-muted)' }}>
+                    <td colSpan="4" style={{ padding: '32px', textAlign: 'center', color: 'var(--text-muted)' }}>
                       Chưa có tài khoản nào được kết nối. Hãy thêm tài khoản để bắt đầu đồng bộ.
                     </td>
                   </tr>
                 ) : (
-                  accounts.map(acc => (
-                    <tr key={acc.id} style={{ borderBottom: '1px solid rgba(255,255,255,0.04)' }}>
-                      <td style={{ padding: '16px', fontWeight: 600, color: '#6366f1' }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                          <span>{acc.label}</span>
-                          {getAccountRole(acc.bearer_token) === 'developer' && (
-                            <span style={{ 
-                              background: 'linear-gradient(to right, #6366f1, #3b82f6)', 
-                              color: 'white', 
-                              fontSize: '0.65rem', 
-                              padding: '2px 8px', 
-                              borderRadius: '20px', 
-                              fontWeight: 700,
-                              display: 'inline-flex',
-                              alignItems: 'center',
-                              gap: '3px'
-                            }}>
-                              <Code size={10} /> DEV
-                            </span>
+                  accounts.map(acc => {
+                    const isEditing = editingAccount && editingAccount.id === acc.id;
+                    const isChecking = !!checkingAccounts[acc.id];
+                    const tokenStatus = tokenStatuses[acc.id];
+
+                    return (
+                      <tr key={acc.id} style={{ borderBottom: '1px solid rgba(255,255,255,0.04)' }}>
+                        <td style={{ padding: '16px', fontWeight: 600, color: '#6366f1' }}>
+                          {isEditing ? (
+                            <input
+                              type="text"
+                              value={editingAccount.label}
+                              onChange={e => setEditingAccount(prev => ({ ...prev, label: e.target.value }))}
+                              placeholder="Tên gợi nhớ..."
+                              style={{ width: '100%', minWidth: '150px', padding: '8px 10px' }}
+                            />
+                          ) : (
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                              <span>{acc.label}</span>
+                              {getAccountRole(acc.bearer_token) === 'developer' && (
+                                <span style={{ 
+                                  background: 'linear-gradient(to right, #6366f1, #3b82f6)', 
+                                  color: 'white', 
+                                  fontSize: '0.65rem', 
+                                  padding: '2px 8px', 
+                                  borderRadius: '20px', 
+                                  fontWeight: 700,
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '3px'
+                                }}>
+                                  <Code size={10} /> DEV
+                                </span>
+                              )}
+                            </div>
                           )}
-                        </div>
-                      </td>
-                      <td style={{ padding: '16px', fontFamily: 'monospace', color: 'var(--text-muted)' }}>
-                        {acc.bearer_token.substring(0, 40)}...
-                      </td>
-                      <td style={{ padding: '16px', textAlign: 'center' }}>
-                        <button 
-                          onClick={() => handleDeleteAccount(acc.id)} 
-                          style={{ background: 'transparent', color: 'var(--accent)', padding: '6px', border: 'none', cursor: 'pointer' }}
-                          title="Xóa tài khoản"
-                        >
-                          <Trash2 size={18} />
-                        </button>
-                      </td>
-                    </tr>
-                  ))
+                        </td>
+                        <td style={{ padding: '16px', fontFamily: 'monospace', color: 'var(--text-muted)' }}>
+                          {isEditing ? (
+                            <input
+                              type="text"
+                              value={editingAccount.bearer_token}
+                              onChange={e => setEditingAccount(prev => ({ ...prev, bearer_token: e.target.value }))}
+                              placeholder="Dán Bearer Token mới..."
+                              style={{ width: '100%', minWidth: '260px', padding: '8px 10px', fontFamily: 'monospace' }}
+                            />
+                          ) : (
+                            <span>{acc.bearer_token.substring(0, 40)}...</span>
+                          )}
+                        </td>
+                        <td style={{ padding: '16px' }}>
+                          {tokenStatus ? (
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                              <span
+                                style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '5px',
+                                  width: 'fit-content',
+                                  padding: '4px 10px',
+                                  borderRadius: '20px',
+                                  fontSize: '0.75rem',
+                                  fontWeight: 600,
+                                  background: tokenStatus.valid ? 'rgba(16, 185, 129, 0.15)' : 'rgba(239, 68, 68, 0.15)',
+                                  color: tokenStatus.valid ? '#10b981' : '#ef4444'
+                                }}
+                                title={tokenStatus.message}
+                              >
+                                {tokenStatus.valid ? <CheckCircle size={13} /> : <AlertCircle size={13} />}
+                                {tokenStatus.valid ? 'Còn hiệu lực' : (tokenStatus.status === 'expired' ? 'Hết hạn' : 'Lỗi')}
+                              </span>
+                              {tokenStatus.expires_at && (
+                                <span style={{ fontSize: '0.7rem', color: 'var(--text-muted)' }}>
+                                  Hết hạn: {new Date(tokenStatus.expires_at).toLocaleString('vi-VN')}
+                                </span>
+                              )}
+                            </div>
+                          ) : (
+                            <span style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>Chưa kiểm tra</span>
+                          )}
+                        </td>
+                        <td style={{ padding: '16px', textAlign: 'center' }}>
+                          {isEditing ? (
+                            <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
+                              <button
+                                type="button"
+                                onClick={handleUpdateAccount}
+                                disabled={updatingAccount}
+                                style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '4px',
+                                  background: 'var(--secondary)',
+                                  color: 'white',
+                                  padding: '6px 12px',
+                                  borderRadius: '6px',
+                                  border: 'none',
+                                  cursor: updatingAccount ? 'wait' : 'pointer',
+                                  fontSize: '0.8rem',
+                                  fontWeight: 600
+                                }}
+                                title="Lưu token mới"
+                              >
+                                <Check size={15} /> {updatingAccount ? 'Đang lưu...' : 'Lưu'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setEditingAccount(null)}
+                                disabled={updatingAccount}
+                                style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '4px',
+                                  background: 'rgba(255,255,255,0.08)',
+                                  color: 'var(--text-secondary)',
+                                  padding: '6px 10px',
+                                  borderRadius: '6px',
+                                  border: '1px solid var(--border-color)',
+                                  cursor: 'pointer',
+                                  fontSize: '0.8rem'
+                                }}
+                                title="Hủy"
+                              >
+                                <X size={15} /> Hủy
+                              </button>
+                            </div>
+                          ) : (
+                            <div style={{ display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
+                              <button
+                                type="button"
+                                onClick={() => handleCheckAccountToken(acc.id)}
+                                disabled={isChecking}
+                                style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '5px',
+                                  background: 'rgba(16, 185, 129, 0.12)',
+                                  color: '#10b981',
+                                  padding: '6px 10px',
+                                  borderRadius: '6px',
+                                  border: '1px solid rgba(16, 185, 129, 0.3)',
+                                  cursor: isChecking ? 'wait' : 'pointer',
+                                  fontSize: '0.78rem',
+                                  fontWeight: 600
+                                }}
+                                title="Kiểm tra token còn hiệu lực không"
+                              >
+                                <RefreshCw size={14} className={isChecking ? 'spin' : ''} />
+                                {isChecking ? 'Đang check...' : 'Check'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleStartEditAccount(acc)}
+                                style={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: '5px',
+                                  background: 'rgba(99, 102, 241, 0.12)',
+                                  color: '#818cf8',
+                                  padding: '6px 10px',
+                                  borderRadius: '6px',
+                                  border: '1px solid rgba(99, 102, 241, 0.3)',
+                                  cursor: 'pointer',
+                                  fontSize: '0.78rem',
+                                  fontWeight: 600
+                                }}
+                                title="Cập nhật token mới"
+                              >
+                                <Edit2 size={14} /> Update
+                              </button>
+                              <button 
+                                onClick={() => handleDeleteAccount(acc.id)} 
+                                style={{ background: 'transparent', color: 'var(--accent)', padding: '6px', border: 'none', cursor: 'pointer' }}
+                                title="Xóa tài khoản"
+                              >
+                                <Trash2 size={18} />
+                              </button>
+                            </div>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>
