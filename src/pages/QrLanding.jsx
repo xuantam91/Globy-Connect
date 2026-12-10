@@ -2,36 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { useParams, useSearchParams, useNavigate } from 'react-router-dom';
 import { Globe, Mic, CheckCircle, RefreshCw, Cpu, Volume2, Sliders, Sun, Moon, ArrowLeft, Heart, Home, Sparkles, AlertTriangle } from 'lucide-react';
 
-// Group presets by base name (strip Nam/Nữ suffix)
-function groupPresets(presets) {
-  const map = {};
-  presets.forEach(p => {
-    const baseName = p.name.replace(/\s*\((Nam|Nữ|Male|Female)\)\s*$/i, '').replace(/\s+/g, ' ').trim();
-    if (!map[baseName]) {
-      map[baseName] = {
-        baseName,
-        icon: p.icon || '✨',
-        description: p.description || '',
-        language: p.language,
-        model: p.llm_model,
-        variants: []
-      };
-    }
-    let gender = p.gender;
-    if (!gender || gender === 'neutral') {
-      const nameLower = p.name.toLowerCase();
-      gender = nameLower.includes('(nam)') || nameLower.includes('(male)') ? 'male'
-        : nameLower.includes('(nữ)') || nameLower.includes('(female)') ? 'female'
-        : 'neutral';
-    }
-    map[baseName].variants.push({ ...p, gender });
-    // Use the first variant's icon/description as group defaults
-    if (!map[baseName].icon || map[baseName].icon === '✨') {
-      map[baseName].icon = p.icon || '✨';
-    }
-  });
-  return Object.values(map);
-}
+import { groupPresets } from '../utils/presets';
 
 export default function QrLanding() {
   const navigate = useNavigate();
@@ -771,13 +742,13 @@ export default function QrLanding() {
           <div style={s.sectionTitle}>Chọn chế độ:</div>
           <div style={s.scrollArea}>
             {groups.map((group) => {
-              const hasGenderVariants = group.variants.length > 1 && group.variants.some(v => v.gender !== 'neutral');
+              const hasGenderVariants = group.variants.length > 1;
               const isGroupSelected = group.variants.some(v => String(v.id) === String(selectedTemplate));
 
               if (hasGenderVariants) {
                 // Grouped card with gender toggle
                 return (
-                  <div key={group.baseName} style={s.groupCard(isGroupSelected)}>
+                  <div key={group.key} data-preset-group={group.key} style={s.groupCard(isGroupSelected)}>
                     <div style={s.groupHeader}>
                       <div style={s.groupIcon}>{group.icon}</div>
                       <div style={s.groupInfo}>
@@ -815,6 +786,7 @@ export default function QrLanding() {
                 return (
                   <div
                     key={variant.id}
+                    data-preset-group={group.key}
                     onClick={() => setSelectedTemplate(variant.id)}
                     style={s.singleCard(isActive)}
                   >

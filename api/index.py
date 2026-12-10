@@ -46,7 +46,10 @@ from api.app.core.database import Base, engine, get_db
 from api.app.models import Device, XiaozhiAccount, Preset, SystemSetting
 from api.app.services.xiaozhi_service import XiaozhiService
 
-# Auto create tables on startup
+from api.app.preset_ordering import migrate_preset_source, ordered_presets, append_preset, group_key
+
+# Upgrade existing SQLite/PostgreSQL tables before querying the new column.
+migrate_preset_source(engine)
 Base.metadata.create_all(bind=engine)
 
 app = FastAPI(title="Xiaozhi Lite Connect API")
@@ -587,6 +590,7 @@ async def apply_qr_template(qr: QrApply, background_tasks: BackgroundTasks, db: 
                 db_preset = Preset(
                     name=final_preset_name,
                     description=f"Cấu hình đóng góp bởi {final_contributor}",
+                    source="user",
                     llm_model=qr.llm_model,
                     language=qr.language,
                     tts_voice=qr.tts_voice,
@@ -598,7 +602,7 @@ async def apply_qr_template(qr: QrApply, background_tasks: BackgroundTasks, db: 
                     is_public=True,
                     gender=detect_gender(final_preset_name, qr.tts_voice)
                 )
-                db.add(db_preset)
+                append_preset(db, db_preset)
                 db.commit()
     else:
         # 1. First search in Database Presets
@@ -865,7 +869,7 @@ async def get_xiaozhi_voices(db: Session = Depends(get_db)):
 # Presets APIs
 @app.get("/api/presets")
 def get_presets(db: Session = Depends(get_db)):
-    presets_db = db.scalars(select(Preset).order_by(Preset.sort_order.asc(), Preset.id.asc())).all()
+    presets_db = ordered_presets(db)
     res = []
     for p in presets_db:
         res.append({
@@ -883,6 +887,7 @@ def get_presets(db: Session = Depends(get_db)):
             "icon": p.icon or "✨",
             "version": p.version or 1,
             "is_public": p.is_public,
+            "source": p.source or "admin",
             "sort_order": p.sort_order or 0,
             "is_default": p.is_default or False,
             "gender": p.gender or "neutral"
@@ -908,7 +913,7 @@ def create_preset(p: PresetCreate, db: Session = Depends(get_db)):
         gender=resolved_gender,
         is_public=True
     )
-    db.add(db_preset)
+    append_preset(db, db_preset)
     db.commit()
     db.refresh(db_preset)
     return {"success": True, "id": db_preset.id}
@@ -970,18 +975,39 @@ def delete_preset(preset_id: int, db: Session = Depends(get_db)):
     db.commit()
     return {"success": True}
 
+class PresetReorder(BaseModel):
+    ordered_ids: List[str]
+
+
 @app.post("/api/presets/reorder")
-def reorder_presets(body: dict, db: Session = Depends(get_db)):
-    """Receive ordered list of preset IDs and update sort_order accordingly."""
-    ordered_ids = body.get("ordered_ids", [])
-    if not ordered_ids:
-        return {"success": False, "message": "No ordered_ids provided"}
-    for idx, pid in enumerate(ordered_ids):
-        db_preset = db.scalar(select(Preset).where(Preset.id == int(pid)))
-        if db_preset:
-            db_preset.sort_order = idx
+def reorder_presets(body: PresetReorder, db: Session = Depends(get_db)):
+    rows = ordered_presets(db)
+    admin = {str(p.id): p for p in rows if p.source == "admin"}
+    ids = body.ordered_ids
+    if not ids or len(ids) != len(set(ids)) or set(ids) != set(admin):
+        raise HTTPException(status_code=409, detail="Danh sách đã thay đổi. Vui lòng tải lại và sắp xếp lại.")
+    # Keep variants together even if a caller sends interleaved IDs.
+    groups = {}
+    for pid in ids:
+        preset = admin[pid]
+        groups.setdefault(group_key(preset), []).append(preset)
+    for index, preset in enumerate(p for variants in groups.values() for p in variants):
+        preset.sort_order = index
     db.commit()
     return {"success": True}
+
+@app.post("/api/presets/{preset_id}/promote")
+def promote_preset(preset_id: int, db: Session = Depends(get_db)):
+    preset = db.get(Preset, preset_id)
+    if not preset:
+        raise HTTPException(status_code=404, detail="Preset not found")
+    if preset.source != "admin":
+        rows = ordered_presets(db)
+        preset.source = "admin"
+        preset.sort_order = max((p.sort_order or 0 for p in rows), default=-1) + 1
+        db.commit()
+    return {"success": True}
+
 
 @app.post("/api/presets/{preset_id}/set-default")
 def set_default_preset(preset_id: int, db: Session = Depends(get_db)):
@@ -1026,7 +1052,7 @@ async def import_presets(file: UploadFile = File(...), db: Session = Depends(get
                     gender=item.get("gender") or detect_gender(item.get("name", ""), item.get("tts_voice", "")),
                     is_public=True
                 )
-                db.add(db_preset)
+                append_preset(db, db_preset)
                 imported_count += 1
             db.commit()
         except Exception as e:
@@ -1070,7 +1096,7 @@ async def import_presets(file: UploadFile = File(...), db: Session = Depends(get
                     gender=row.get("gender") or detect_gender(row.get("name", ""), row.get("tts_voice", "")),
                     is_public=True
                 )
-                db.add(db_preset)
+                append_preset(db, db_preset)
                 imported_count += 1
             db.commit()
         except Exception as e:
@@ -1139,7 +1165,7 @@ async def import_presets(file: UploadFile = File(...), db: Session = Depends(get
                     gender=get_cell("gender", "") or detect_gender(name, get_cell("tts_voice", "")),
                     is_public=True
                 )
-                db.add(db_preset)
+                append_preset(db, db_preset)
                 imported_count += 1
             db.commit()
         except Exception as e:

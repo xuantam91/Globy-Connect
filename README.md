@@ -21,8 +21,8 @@ cd Xiaozhi_Dashboard_Lite
 # Cài đặt thư viện Frontend
 npm install
 
-# Khởi tạo môi trường ảo Python và cài đặt Backend dependencies
-python3 -m venv .venv
+# Khởi tạo môi trường ảo Python 3.12 và cài đặt Backend dependencies
+python3.12 -m venv .venv
 source .venv/bin/activate
 pip install -r api/requirements.txt
 ```
@@ -69,3 +69,23 @@ Dự án đã được cấu trúc dạng Monorepo chuẩn Vercel (Frontend tạ
    vercel --prod
    ```
    Vercel sẽ tự động build frontend React và biên dịch thư mục `/api` thành các Serverless Functions chạy Python.
+
+## Quản lý thứ tự và nhân bản cấu hình AI
+
+- Admin và trang QR cùng gom các biến thể `(Nam)`, `(Nữ)`, `(Male)`, `(Female)` theo tên gốc, nguồn tạo, ngôn ngữ và model. Thứ tự nhóm do admin đặt được dùng chung cho hai trang.
+- Cấu hình Admin luôn đứng trước cấu hình đóng góp. Dùng ↑, ↓, ⇈ hoặc chọn vị trí để di chuyển cả nhóm. Cấu hình mới nằm cuối nhóm nguồn tương ứng; thêm biến thể vào nhóm có sẵn giữ vị trí của nhóm.
+- Mỗi biến thể có thao tác xem, sửa, mặc định, xóa và **Nhân bản** riêng. Nhân bản điền sẵn form, chỉ tạo bản mới sau khi bấm **Lưu bản sao**; bản gốc và trạng thái mặc định được giữ nguyên.
+- Có thể **Chuyển thành Admin** một cấu hình đóng góp để đưa vào danh sách do admin sắp xếp.
+- Khi backend khởi chạy, migration bổ sung `presets.source` cho SQLite/PostgreSQL hiện có và phân loại dữ liệu cũ dựa trên tên/mô tả đóng góp. Migration chạy lại không ghi đè nguồn đã gán, prompt hoặc vị trí cũ. Tài khoản database cần quyền thêm cột. Không cần chạy script đồng bộ/xóa dữ liệu.
+
+## Kiểm thử thay đổi preset
+
+```bash
+npm test
+python3.12 -m unittest discover -s tests -p 'test_*.py' -v
+npx playwright install chromium
+npm run test:browser
+npm run build
+```
+
+Backend tests dùng database SQLite tạm và giả lập API thiết bị, không truy cập loa thật. Browser tests dùng Chromium với API fixtures để kiểm tra thao tác ở admin và QR trên màn hình di động; Vite tự chạy ở cổng 5187. Backend tests yêu cầu các thư viện trong `api/requirements.txt` đã được cài cho Python 3.12.

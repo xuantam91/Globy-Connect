@@ -1,6 +1,9 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
+import { groupPresets, movePresetGroup } from '../utils/presets';
 import { useNavigate } from 'react-router-dom';
 import { RefreshCw, Search, Sliders, Cpu, Globe, Volume2, QrCode, CheckCircle, FileText, Trash2, ChevronDown, ChevronUp, Music as MusicIcon, Cloud, BookOpen, AlertCircle, Mic, Sun, Moon, Upload, Plus, Layers, ArrowLeft, Code, ShieldCheck, Edit2, Check, X } from 'lucide-react';
+
+const presetActionStyle = { background: 'rgba(99,102,241,0.12)', color: 'var(--text-primary)', padding: '5px 8px', borderRadius: '5px', fontSize: '0.72rem', border: 'none', cursor: 'pointer' };
 
 export default function AdminDashboard() {
   const navigate = useNavigate();
@@ -35,6 +38,10 @@ export default function AdminDashboard() {
 
   // Presets Database State
   const [presets, setPresets] = useState([]);
+  const [savingPresetOrder, setSavingPresetOrder] = useState(false);
+  const presetNameRef = useRef(null);
+  const presetGroups = groupPresets(presets);
+  const adminPresetGroups = presetGroups.filter(g => g.source === 'admin');
   const [selectedPreset, setSelectedPreset] = useState('');
 
   // Supabase Configuration State
@@ -200,15 +207,6 @@ export default function AdminDashboard() {
   useEffect(() => {
     setCurrentPage(1);
   }, [search]);
-
-  useEffect(() => {
-    const list = voices[presetLanguage] || [];
-    if (list.length > 0) {
-      if (!list.some(v => v.id === presetTtsVoice)) {
-        setPresetTtsVoice(list[0].id);
-      }
-    }
-  }, [presetLanguage]);
 
   const getAccountRole = (token) => {
     if (!token) return 'user';
@@ -562,6 +560,8 @@ export default function AdminDashboard() {
         setPresetExtensions(['2', '104']);
         setPresetCharacterPrompt('You are Lily, a friendly teacher...');
         fetchPresets();
+      } else {
+        showNotification(data.message || data.detail || 'Lỗi lưu cấu hình mẫu', 'error');
       }
     } catch (err) {
       showNotification('Lỗi lưu cấu hình mẫu', 'error');
@@ -618,21 +618,55 @@ export default function AdminDashboard() {
     }
   };
 
-  const handleMovePreset = async (index, direction) => {
-    const newList = [...presets];
-    const targetIndex = direction === 'up' ? index - 1 : index + 1;
-    if (targetIndex < 0 || targetIndex >= newList.length) return;
-    [newList[index], newList[targetIndex]] = [newList[targetIndex], newList[index]];
+  const handleMovePreset = async (groupKey, targetPosition) => {
+    if (savingPresetOrder) return;
+    const newList = movePresetGroup(presets, groupKey, targetPosition);
+    if (!newList) return;
+    setSavingPresetOrder(true);
     setPresets(newList);
     try {
-      await fetch('/api/presets/reorder', {
+      const res = await fetch('/api/presets/reorder', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ordered_ids: newList.map(p => p.id) })
+        body: JSON.stringify({ ordered_ids: newList.filter(p => p.source === 'admin').map(p => p.id) })
       });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.detail || 'Lỗi sắp xếp');
     } catch (err) {
-      showNotification('Lỗi sắp xếp', 'error');
-      fetchPresets();
+      setPresets(presets);
+      showNotification(err.message || 'Lỗi sắp xếp', 'error');
+    } finally {
+      await fetchPresets();
+      setSavingPresetOrder(false);
+    }
+  };
+
+  const handleCopyPreset = (p) => {
+    handleEditPreset(p);
+    const suffix = p.name.match(/\s*\((Nam|Nữ|Male|Female)\)\s*$/i)?.[0] || '';
+    const base = suffix ? p.name.slice(0, -suffix.length) : p.name;
+    let copyName = `${base} (Bản sao)${suffix}`;
+    let number = 2;
+    while (presets.some(preset => preset.name === copyName)) {
+      copyName = `${base} (Bản sao ${number++})${suffix}`;
+    }
+    setPresetFormMode('copy');
+    setEditingPresetId(null);
+    setNewPresetName(copyName);
+    presetNameRef.current?.focus();
+    presetNameRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    showNotification('Đã điền bản sao vào form. Chỉnh sửa rồi bấm Lưu bản sao.');
+  };
+
+  const handlePromotePreset = async (id) => {
+    try {
+      const res = await fetch(`/api/presets/${id}/promote`, { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.detail || 'Không thể chuyển cấu hình');
+      await fetchPresets();
+      showNotification('Đã chuyển thành cấu hình Admin');
+    } catch (err) {
+      showNotification(err.message, 'error');
     }
   };
 
@@ -1286,86 +1320,52 @@ export default function AdminDashboard() {
                   <p>Chưa có Preset nào. Hãy tạo mới bên phải hoặc nhập từ Excel/JSON.</p>
                 </div>
               ) : (
-                presets.map((p, idx) => (
-                  <div key={p.id} style={{
-                    background: p.is_default ? 'rgba(16, 185, 129, 0.06)' : 'rgba(255,255,255,0.02)',
-                    border: p.is_default ? '1.5px solid #10b981' : '1px solid var(--border-color)',
-                    padding: '12px',
-                    borderRadius: '12px',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: '6px',
-                    position: 'relative'
-                  }}>
-                    {/* Row 1: Icon + Name + Reorder arrows */}
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flex: 1, minWidth: 0 }}>
-                        <span style={{ fontSize: '1.1rem' }}>{p.icon || '✨'}</span>
-                        <span style={{ fontWeight: 700, color: 'var(--text-primary)', fontSize: '0.85rem', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{p.name}</span>
-                        <span style={{ fontSize: '0.6rem', background: 'rgba(99, 102, 241, 0.15)', color: '#818cf8', padding: '1px 5px', borderRadius: '4px', fontWeight: 600, flexShrink: 0 }}>
-                          v{p.version || 1}
-                        </span>
-                        {p.is_default && (
-                          <span style={{ fontSize: '0.6rem', background: 'rgba(16, 185, 129, 0.2)', color: '#10b981', padding: '1px 6px', borderRadius: '4px', fontWeight: 700, flexShrink: 0 }}>
-                            ⭐ Mặc định
-                          </span>
-                        )}
+                presetGroups.map((group, idx) => {
+                  const adminIndex = adminPresetGroups.findIndex(g => g.key === group.key);
+                  const isAdmin = group.source === 'admin';
+                  const hasDefault = group.variants.some(p => p.is_default);
+                  return (
+                    <React.Fragment key={group.key}>
+                      {(idx === 0 || presetGroups[idx - 1].source !== group.source) && (
+                        <h4 style={{ margin: '8px 0', color: 'var(--text-secondary)' }}>
+                          {isAdmin ? 'Cấu hình Admin' : 'Người dùng đóng góp'} ({presetGroups.filter(g => g.source === group.source).length} nhóm)
+                        </h4>
+                      )}
+                      <div data-preset-group={group.key} style={{ background: hasDefault ? 'rgba(16,185,129,0.06)' : 'rgba(255,255,255,0.02)', border: hasDefault ? '1.5px solid #10b981' : '1px solid var(--border-color)', padding: '12px', borderRadius: '12px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                          <strong style={{ fontSize: '0.9rem' }}>{group.icon} {group.baseName}</strong>
+                          {isAdmin && (
+                            <div style={{ display: 'flex', gap: '4px', alignItems: 'center' }}>
+                              <button type="button" style={presetActionStyle} title="Đưa nhóm lên đầu" disabled={savingPresetOrder || adminIndex === 0} onClick={() => handleMovePreset(group.key, 0)}>⇈</button>
+                              <button type="button" style={presetActionStyle} title="Di chuyển nhóm lên" disabled={savingPresetOrder || adminIndex === 0} onClick={() => handleMovePreset(group.key, adminIndex - 1)}>↑</button>
+                              <button type="button" style={presetActionStyle} title="Di chuyển nhóm xuống" disabled={savingPresetOrder || adminIndex === adminPresetGroups.length - 1} onClick={() => handleMovePreset(group.key, adminIndex + 1)}>↓</button>
+                              <select aria-label={`Vị trí nhóm ${group.baseName}`} disabled={savingPresetOrder} value={adminIndex} onChange={e => handleMovePreset(group.key, Number(e.target.value))} style={{ padding: '3px', width: '75px', fontSize: '0.72rem' }}>
+                                {adminPresetGroups.map((g, i) => <option key={g.key} value={i}>Vị trí {i + 1}</option>)}
+                              </select>
+                            </div>
+                          )}
+                        </div>
+                        {group.description && <p style={{ fontSize: '0.75rem', color: 'var(--text-secondary)' }}>{group.description}</p>}
+                        <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)' }}>{group.model} · {group.language?.toUpperCase()}</div>
+                        {group.variants.map(p => (
+                          <div key={p.id} data-preset-id={p.id} style={{ display: 'flex', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap', alignItems: 'center', borderTop: '1px solid var(--border-color)', paddingTop: '8px' }}>
+                            <span style={{ fontSize: '0.75rem' }}>
+                              {getPresetGenderIcon(p)} {p.gender === 'male' ? 'Giọng Nam' : p.gender === 'female' ? 'Giọng Nữ' : p.name} · v{p.version || 1} {p.is_default && <span style={{ color: '#10b981' }}>⭐ Mặc định</span>}
+                            </span>
+                            <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
+                              <button type="button" style={presetActionStyle} title="Đặt làm mặc định" onClick={() => handleSetDefault(p.id)}>⭐</button>
+                              <button type="button" style={presetActionStyle} onClick={() => setViewingPreset(p)}>Xem</button>
+                              <button type="button" style={presetActionStyle} onClick={() => handleEditPreset(p)}>Sửa</button>
+                              <button type="button" style={presetActionStyle} onClick={() => handleCopyPreset(p)}>Nhân bản</button>
+                              {!isAdmin && <button type="button" style={presetActionStyle} disabled={savingPresetOrder} onClick={() => handlePromotePreset(p.id)}>Chuyển thành Admin</button>}
+                              <button type="button" style={{ ...presetActionStyle, color: '#f43f5e', background: 'rgba(244,63,94,0.1)' }} onClick={() => handleDeletePreset(p.id)}>Xóa</button>
+                            </div>
+                          </div>
+                        ))}
                       </div>
-                      {/* Reorder arrows */}
-                      <div style={{ display: 'flex', gap: '2px', flexShrink: 0, marginLeft: '8px' }}>
-                        <button
-                          onClick={() => handleMovePreset(idx, 'up')}
-                          disabled={idx === 0}
-                          style={{ background: 'rgba(255,255,255,0.06)', color: idx === 0 ? 'var(--text-muted)' : 'var(--text-primary)', padding: '2px 6px', borderRadius: '4px', fontSize: '0.75rem', cursor: idx === 0 ? 'default' : 'pointer', border: 'none', opacity: idx === 0 ? 0.3 : 1 }}
-                          type="button" title="Di chuyển lên"
-                        >↑</button>
-                        <button
-                          onClick={() => handleMovePreset(idx, 'down')}
-                          disabled={idx === presets.length - 1}
-                          style={{ background: 'rgba(255,255,255,0.06)', color: idx === presets.length - 1 ? 'var(--text-muted)' : 'var(--text-primary)', padding: '2px 6px', borderRadius: '4px', fontSize: '0.75rem', cursor: idx === presets.length - 1 ? 'default' : 'pointer', border: 'none', opacity: idx === presets.length - 1 ? 0.3 : 1 }}
-                          type="button" title="Di chuyển xuống"
-                        >↓</button>
-                      </div>
-                    </div>
-                    {p.description && (
-                      <p style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', lineHeight: '1.3' }}>{p.description}</p>
-                    )}
-                    {/* Row 2: Meta + Action buttons */}
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderTop: '1px solid rgba(255,255,255,0.03)', paddingTop: '6px', marginTop: '2px' }}>
-                      <div style={{ display: 'flex', gap: '8px', alignItems: 'center', fontSize: '0.68rem', color: 'var(--text-muted)' }}>
-                        <span>{p.llm_model}</span>
-                        <span>{p.language?.toUpperCase()}</span>
-                        {getPresetGenderIcon(p) && (
-                          <span style={{ fontSize: '0.8rem', lineHeight: 1 }} title={p.gender}>
-                            {getPresetGenderIcon(p)}
-                          </span>
-                        )}
-                      </div>
-                      <div style={{ display: 'flex', gap: '3px' }}>
-                        <button
-                          onClick={() => handleSetDefault(p.id)}
-                          style={{ background: p.is_default ? 'rgba(16, 185, 129, 0.15)' : 'rgba(255,255,255,0.05)', color: p.is_default ? '#10b981' : 'var(--text-muted)', padding: '3px 7px', borderRadius: '4px', fontSize: '0.7rem', cursor: 'pointer', border: 'none' }}
-                          type="button" title="Đặt làm mặc định"
-                        >⭐</button>
-                        <button
-                          onClick={() => setViewingPreset(p)}
-                          style={{ background: 'rgba(255,255,255,0.05)', color: 'var(--text-primary)', padding: '3px 7px', borderRadius: '4px', fontSize: '0.7rem', cursor: 'pointer', border: 'none' }}
-                          type="button"
-                        >Xem</button>
-                        <button
-                          onClick={() => handleEditPreset(p)}
-                          style={{ background: 'rgba(99, 102, 241, 0.15)', color: '#818cf8', padding: '3px 7px', borderRadius: '4px', fontSize: '0.7rem', cursor: 'pointer', fontWeight: 600, border: 'none' }}
-                          type="button"
-                        >Sửa</button>
-                        <button
-                          onClick={() => handleDeletePreset(p.id)}
-                          style={{ background: 'rgba(244, 63, 94, 0.1)', color: '#f43f5e', padding: '3px 7px', borderRadius: '4px', fontSize: '0.7rem', cursor: 'pointer', border: 'none' }}
-                          type="button"
-                        >Xóa</button>
-                      </div>
-                    </div>
-                  </div>
-                ))
+                    </React.Fragment>
+                  );
+                })
               )}
             </div>
           </div>
@@ -1374,7 +1374,7 @@ export default function AdminDashboard() {
           <div style={{ borderLeft: '1px solid var(--border-color)', paddingLeft: '32px', display: 'flex', flexDirection: 'column', height: '620px', justifyContent: 'space-between', overflow: 'hidden' }}>
             <h3 style={{ fontSize: '1.2rem', fontWeight: 700, marginBottom: '16px', display: 'flex', alignItems: 'center', gap: '8px' }}>
               <Plus size={20} style={{ color: presetFormMode === 'edit' ? 'var(--primary)' : 'var(--secondary)' }} />
-              {presetFormMode === 'edit' ? 'Cập nhật Preset mẫu' : 'Lưu thiết lập thành Preset Mẫu'}
+              {presetFormMode === 'edit' ? 'Cập nhật Preset mẫu' : presetFormMode === 'copy' ? 'Nhân bản cấu hình' : 'Lưu thiết lập thành Preset Mẫu'}
             </h3>
             
             <form onSubmit={handleCreatePreset} style={{ display: 'flex', flexDirection: 'column', height: '100%', justifyContent: 'space-between', overflow: 'hidden' }}>
@@ -1387,6 +1387,7 @@ export default function AdminDashboard() {
                     <input 
                       type="text" 
                       placeholder="Ví dụ: Kể chuyện cổ tích..." 
+                      ref={presetNameRef}
                       value={newPresetName}
                       onChange={e => setNewPresetName(e.target.value)}
                       required
@@ -1452,7 +1453,10 @@ export default function AdminDashboard() {
                   </div>
                   <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
                     <label style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>Ngôn ngữ loa</label>
-                    <select value={presetLanguage} onChange={e => setPresetLanguage(e.target.value)}>
+                    <select value={presetLanguage} onChange={e => {
+                      setPresetLanguage(e.target.value);
+                      setPresetTtsVoice((voices[e.target.value] || [])[0]?.id || '');
+                    }}>
                       {languages.map(l => <option key={l.code} value={l.code}>{l.name}</option>)}
                     </select>
                   </div>
@@ -1463,6 +1467,9 @@ export default function AdminDashboard() {
                   <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
                     <label style={{ fontSize: '0.8rem', color: 'var(--text-secondary)' }}>Giọng nói Assistant</label>
                     <select value={presetTtsVoice} onChange={e => setPresetTtsVoice(e.target.value)}>
+                      {presetTtsVoice && !(voices[presetLanguage] || []).some(v => v.id === presetTtsVoice) && (
+                        <option value={presetTtsVoice}>Giọng hiện tại</option>
+                      )}
                       {(voices[presetLanguage] || []).map(v => <option key={v.id} value={v.id}>{v.name}</option>)}
                     </select>
                   </div>
@@ -1627,7 +1634,7 @@ export default function AdminDashboard() {
 
               {/* Action buttons */}
               <div style={{ display: 'flex', gap: '10px', width: '100%' }}>
-                {presetFormMode === 'edit' && (
+                {presetFormMode !== 'create' && (
                   <button 
                     type="button" 
                     onClick={() => {
@@ -1642,6 +1649,7 @@ export default function AdminDashboard() {
                       setPresetAsrSpeed('normal');
                       setPresetTtsSpeechSpeed('normal');
                       setPresetTtsPitch(0);
+                      setPresetGender('neutral');
                       setPresetExtensions(['2', '104']);
                       setPresetCharacterPrompt('You are Lily, a friendly teacher...');
                     }}
@@ -1651,7 +1659,7 @@ export default function AdminDashboard() {
                   </button>
                 )}
                 <button type="submit" style={{ background: 'linear-gradient(to right, #6366f1, #10b981)', color: 'white', padding: '12px', borderRadius: '8px', fontWeight: 600, display: 'flex', justifyContent: 'center', alignItems: 'center', gap: '8px', flex: 2 }}>
-                  <Plus size={18} /> {presetFormMode === 'edit' ? 'Cập nhật Preset' : 'Tạo Preset Mới'}
+                  <Plus size={18} /> {presetFormMode === 'edit' ? 'Cập nhật Preset' : presetFormMode === 'copy' ? 'Lưu bản sao' : 'Tạo Preset Mới'}
                 </button>
               </div>
             </form>

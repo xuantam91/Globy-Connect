@@ -64,6 +64,7 @@ class Preset(Base):
     is_public = Column(Boolean, default=True)
     icon = Column(String(50), default="✨")
     version = Column(Integer, default=1)
+    source = Column(String(20), default="admin", nullable=False)
     sort_order = Column(Integer, default=0)
     is_default = Column(Boolean, default=False)
     gender = Column(String(20), default="neutral")  # 'male', 'female', 'neutral'
