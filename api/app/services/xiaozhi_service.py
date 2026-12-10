@@ -411,16 +411,17 @@ class XiaozhiService:
 
     async def update_device_config(self, device: Device, llm_model: str, language: str, tts_voice: str, tts_speech_speed: str, asr_speed: str, tts_pitch: int, mcp_endpoints: list, character: str) -> tuple[bool, str]:
         """Saves config to DB and uploads to Xiaozhi API. Returns (success: bool, error_message: str)."""
-        # Save to DB
-        device.current_language = language
-        device.current_voice = tts_voice
-        device.ai_prompt_template = character
-        device.llm_model = llm_model
-        device.asr_speed = asr_speed
-        device.tts_speech_speed = tts_speech_speed
-        device.tts_pitch = tts_pitch
-        device.mcp_endpoints_json = json.dumps(mcp_endpoints)
-        self.db.commit()
+        # Publish local settings only after the remote update succeeds.
+        def save_config():
+            device.current_language = language
+            device.current_voice = tts_voice
+            device.ai_prompt_template = character
+            device.llm_model = llm_model
+            device.asr_speed = asr_speed
+            device.tts_speech_speed = tts_speech_speed
+            device.tts_pitch = tts_pitch
+            device.mcp_endpoints_json = json.dumps(mcp_endpoints)
+            self.db.commit()
 
         # Fetch all active accounts
         active_accounts = self.db.scalars(
@@ -428,6 +429,7 @@ class XiaozhiService:
         ).all()
 
         if not active_accounts:
+            save_config()
             logger.info("No active accounts found. Config updated locally.")
             return True, "Cập nhật cơ sở dữ liệu local thành công (Không có tài khoản Xiaozhi active)."
 
@@ -452,6 +454,7 @@ class XiaozhiService:
             self.db.commit()
 
         if target_account.bearer_token.startswith("mock"):
+            save_config()
             return True, "Mock update successful."
 
         if not push_agent_id or push_agent_id == device.external_id:
@@ -487,6 +490,7 @@ class XiaozhiService:
             try:
                 res = await client.post(url, json=payload, headers=headers)
                 if res.status_code in (200, 201):
+                    save_config()
                     logger.info(f"Successfully pushed config to Xiaozhi API for agent {push_agent_id}")
                     return True, "Cập nhật thành công!"
                 elif res.status_code == 401:
@@ -517,6 +521,7 @@ class XiaozhiService:
                         }
                         retry_res = await client.post(retry_url, json=payload, headers=retry_headers)
                         if retry_res.status_code in (200, 201):
+                            save_config()
                             logger.info(f"Successfully pushed config after agent_id re-sync to agent {new_agent_id}")
                             return True, "Cập nhật thành công!"
                         elif retry_res.status_code == 401:

@@ -1,6 +1,6 @@
 from fastapi import FastAPI, Depends, HTTPException, Query, UploadFile, File, BackgroundTasks, Response
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 from sqlalchemy import select, func
 import zipfile
 import xml.etree.ElementTree as ET
@@ -400,7 +400,7 @@ def delete_device(device_id: int, db: Session = Depends(get_db)):
 # Devices API
 @app.get("/api/devices")
 def get_devices(db: Session = Depends(get_db)):
-    devices = db.scalars(select(Device).order_by(Device.name)).all()
+    devices = db.scalars(select(Device).options(joinedload(Device.account).load_only(XiaozhiAccount.id, XiaozhiAccount.label)).order_by(Device.name)).all()
     # Check if empty, auto-create mock devices for first-time use
     if not devices:
         # Simple check, if no accounts exists, create a default mock account to run demo
@@ -415,7 +415,7 @@ def get_devices(db: Session = Depends(get_db)):
         service = XiaozhiService(db)
         import asyncio
         asyncio.run(service.sync_all_accounts())
-        devices = db.scalars(select(Device).order_by(Device.name)).all()
+        devices = db.scalars(select(Device).options(joinedload(Device.account).load_only(XiaozhiAccount.id, XiaozhiAccount.label)).order_by(Device.name)).all()
 
     return {
         "success": True,
@@ -438,6 +438,7 @@ def get_devices(db: Session = Depends(get_db)):
                 "serial_number": d.serial_number,
                 "is_auth": d.is_auth,
                 "app_version": d.app_version,
+                "account_id": d.account_id,
                 "account_label": d.account.label if d.account else "Chưa liên kết",
                 "llm_model": d.llm_model or "qwen"
             }

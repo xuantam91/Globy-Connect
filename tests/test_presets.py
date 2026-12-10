@@ -4,7 +4,7 @@ import json
 import os
 import tempfile
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 _database_dir = tempfile.TemporaryDirectory()
 os.environ["DATABASE_URL"] = "sqlite:///" + _database_dir.name + "/test.db"
@@ -15,7 +15,8 @@ from openpyxl import Workbook
 
 from api.index import app
 from api.app.core.database import Base, engine, SessionLocal
-from api.app.models import Preset, Device, SystemSetting
+from api.app.models import Preset, Device, SystemSetting, XiaozhiAccount
+from api.app.services.xiaozhi_service import XiaozhiService
 from api.app.preset_ordering import migrate_preset_source
 from api.app.preset_catalog import CATALOG_KEY, refresh_catalog
 
@@ -241,6 +242,81 @@ class PresetTests(unittest.TestCase):
         self.assertEqual(self.ids()[0], a)
         self.assertEqual(self.rows()[1]["source"], "user")
         self.assertEqual([p["id"] for p in self.client.get("/api/presets?view=summary").json()["data"]], self.ids())
+
+
+class DeviceAdminTests(unittest.TestCase):
+    def setUp(self):
+        Base.metadata.drop_all(engine)
+        Base.metadata.create_all(engine)
+        self.client = TestClient(app)
+        with SessionLocal() as db:
+            account = XiaozhiAccount(label="Same label", bearer_token="test-token")
+            second = XiaozhiAccount(label="Same label", bearer_token="test-token-2")
+            db.add_all([account, second])
+            db.flush()
+            db.add_all([
+                Device(id=1, external_id="device-1", account=account, agent_id="agent-1", current_voice="old-voice", ai_prompt_template="Old prompt"),
+                Device(id=2, external_id="device-2", account=second, agent_id="agent-2"),
+            ])
+            db.commit()
+        self.payload = dict(device_ids=[1], llm_model="deepseek", language="vi", tts_voice="new-voice", tts_speech_speed="fast", asr_speed="slow", tts_pitch=2, mcp_endpoints=["2"], character="New prompt")
+
+    def upstream(self, statuses):
+        client = MagicMock()
+        client.post = AsyncMock(side_effect=[MagicMock(status_code=status, text="Upstream response") for status in statuses])
+        manager = MagicMock()
+        manager.__aenter__ = AsyncMock(return_value=client)
+        manager.__aexit__ = AsyncMock(return_value=None)
+        return manager, client
+
+    def test_device_accounts_have_distinct_ids_without_per_row_account_queries(self):
+        statements = []
+        def track(conn, cursor, statement, parameters, context, executemany):
+            statements.append(statement)
+        event.listen(engine, "before_cursor_execute", track)
+        try:
+            rows = self.client.get("/api/devices").json()["data"]
+        finally:
+            event.remove(engine, "before_cursor_execute", track)
+        self.assertEqual(len(statements), 1)
+        self.assertNotEqual(rows[0]["account_id"], rows[1]["account_id"])
+        self.assertEqual(rows[0]["account_label"], rows[1]["account_label"])
+        self.assertNotIn("bearer_token", rows[0])
+
+    def test_failed_cloud_update_does_not_change_local_device_configuration(self):
+        manager, client = self.upstream([401])
+        with patch("api.app.services.xiaozhi_service.httpx.AsyncClient", return_value=manager):
+            response = self.client.post("/api/devices/config", json=self.payload)
+        self.assertFalse(response.json()["success"])
+        self.assertEqual(client.post.await_count, 1)
+        with SessionLocal() as db:
+            device = db.get(Device, 1)
+            self.assertEqual(device.current_voice, "old-voice")
+            self.assertEqual(device.ai_prompt_template, "Old prompt")
+
+    def test_successful_cloud_update_persists_settings_and_exact_count(self):
+        manager, client = self.upstream([200])
+        with patch("api.app.services.xiaozhi_service.httpx.AsyncClient", return_value=manager):
+            response = self.client.post("/api/devices/config", json=self.payload)
+        self.assertEqual(response.json()["updated_count"], 1)
+        self.assertEqual(client.post.await_count, 1)
+        with SessionLocal() as db:
+            device = db.get(Device, 1)
+            self.assertEqual(device.current_voice, "new-voice")
+            self.assertEqual(device.ai_prompt_template, "New prompt")
+            self.assertEqual(device.tts_pitch, 2)
+
+    def test_relocated_agent_success_still_persists_only_after_confirmed_retry(self):
+        manager, client = self.upstream([404, 200])
+        async def find(service, device, active_accounts):
+            return "relocated-agent", active_accounts[0]
+        with patch("api.app.services.xiaozhi_service.httpx.AsyncClient", return_value=manager), patch.object(XiaozhiService, "_find_agent_across_accounts", new=find):
+            response = self.client.post("/api/devices/config", json=self.payload)
+        self.assertTrue(response.json()["success"])
+        self.assertEqual(client.post.await_count, 2)
+        with SessionLocal() as db:
+            self.assertEqual(db.get(Device, 1).current_voice, "new-voice")
+            self.assertEqual(db.get(Device, 1).agent_id, "relocated-agent")
 
 
 class MigrationTests(unittest.TestCase):

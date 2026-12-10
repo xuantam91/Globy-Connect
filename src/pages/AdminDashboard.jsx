@@ -1,7 +1,10 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { groupPresets, movePresetGroup } from '../utils/presets';
+import DeviceFilters from '../components/DeviceFilters';
+import { emptyDeviceFilters, prepareDeviceRows, filterDeviceRows, deviceFilterOptions } from '../utils/deviceFilters';
+import { runBulkConfig } from '../utils/bulkConfig';
 import { useNavigate } from 'react-router-dom';
-import { RefreshCw, Search, Sliders, Cpu, Globe, Volume2, QrCode, CheckCircle, FileText, Trash2, ChevronDown, ChevronUp, Music as MusicIcon, Cloud, BookOpen, AlertCircle, Mic, Sun, Moon, Upload, Plus, Layers, ArrowLeft, Code, ShieldCheck, Edit2, Check, X } from 'lucide-react';
+import { RefreshCw, Search, Filter, Sliders, Cpu, Globe, Volume2, QrCode, CheckCircle, FileText, Trash2, ChevronDown, ChevronUp, Music as MusicIcon, Cloud, BookOpen, AlertCircle, Mic, Sun, Moon, Upload, Plus, Layers, ArrowLeft, Code, ShieldCheck, Edit2, Check, X } from 'lucide-react';
 
 const presetActionStyle = { background: 'rgba(99,102,241,0.12)', color: 'var(--text-primary)', padding: '5px 8px', borderRadius: '5px', fontSize: '0.72rem', border: 'none', cursor: 'pointer' };
 
@@ -23,6 +26,13 @@ export default function AdminDashboard() {
   });
   const [devices, setDevices] = useState([]);
   const [search, setSearch] = useState('');
+  const [deviceFilters, setDeviceFilters] = useState(emptyDeviceFilters);
+  const [showDeviceFilters, setShowDeviceFilters] = useState(false);
+  const [isApplyingConfig, setIsApplyingConfig] = useState(false);
+  const [bulkProgress, setBulkProgress] = useState(null);
+  const [bulkResult, setBulkResult] = useState(null);
+  const bulkController = useRef(null);
+  const selectPageRef = useRef(null);
   const [selectedIds, setSelectedIds] = useState([]);
   const [isSyncing, setIsSyncing] = useState(false);
   const [activeTab, setActiveTab] = useState('config'); // config | presets | accounts
@@ -118,6 +128,30 @@ export default function AdminDashboard() {
     ja: [{ id: 'ja_female_1_v1', name: 'Sakura (Nữ)' }, { id: 'ja_male_1_v1', name: 'Kenji (Nam)' }]
   });
 
+  const deviceRows = useMemo(() => prepareDeviceRows(devices, presets), [devices, presets]);
+  const filteredDevices = useMemo(() => filterDeviceRows(deviceRows, deviceFilters, search), [deviceRows, deviceFilters, search]);
+  const devicesPerPage = 4;
+  const totalPages = Math.max(1, Math.ceil(filteredDevices.length / devicesPerPage));
+  const visiblePage = Math.min(currentPage, totalPages);
+  const currentDevices = filteredDevices.slice((visiblePage - 1) * devicesPerPage, visiblePage * devicesPerPage);
+  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+  const activeFilterCount = Object.values(deviceFilters).filter(values => values.length > 0).length;
+  const pageSelectedCount = currentDevices.filter(device => selectedSet.has(device.id)).length;
+
+  useEffect(() => () => bulkController.current?.abort(), []);
+  useEffect(() => { setCurrentPage(page => Math.min(page, totalPages)); }, [totalPages]);
+  useEffect(() => {
+    if (selectPageRef.current) selectPageRef.current.indeterminate = pageSelectedCount > 0 && pageSelectedCount < currentDevices.length;
+  }, [pageSelectedCount, currentDevices.length, activeTab]);
+  useEffect(() => {
+    if (isApplyingConfig) return;
+    const allowed = new Set(filteredDevices.map(device => device.id));
+    setSelectedIds(ids => {
+      const kept = ids.filter(id => allowed.has(id));
+      return kept.length === ids.length ? ids : kept;
+    });
+  }, [filteredDevices, isApplyingConfig]);
+
   useEffect(() => {
     const fetchVoices = async () => {
       try {
@@ -169,6 +203,7 @@ export default function AdminDashboard() {
 
   // Autofill form if exactly one device is selected
   useEffect(() => {
+    if (isApplyingConfig || bulkResult) return;
     if (selectedIds.length === 1) {
       const d = devices.find(x => x.id === selectedIds[0]);
       if (d) {
@@ -202,11 +237,7 @@ export default function AdminDashboard() {
         setSelectedPreset(matched ? matched.id : ''); 
       }
     }
-  }, [selectedIds, devices, presets]);
-
-  useEffect(() => {
-    setCurrentPage(1);
-  }, [search]);
+  }, [selectedIds, devices, presets, isApplyingConfig, bulkResult]);
 
   const getAccountRole = (token) => {
     if (!token) return 'user';
@@ -348,6 +379,7 @@ export default function AdminDashboard() {
   };
 
   const handleSync = async () => {
+    if (isApplyingConfig) return;
     setIsSyncing(true);
     showNotification('Đang đồng bộ dữ liệu từ Xiaozhi...', 'info');
     try {
@@ -366,20 +398,37 @@ export default function AdminDashboard() {
     }
   };
 
-  const handleSelectAll = (e) => {
-    if (e.target.checked) {
-      setSelectedIds(filteredDevices.map(d => d.id));
-    } else {
-      setSelectedIds([]);
-    }
+  const resetDeviceSelection = () => {
+    if (selectedIds.length) showNotification('Đã bỏ lựa chọn cũ khi thay đổi điều kiện lọc.', 'info');
+    setSelectedIds([]);
+    setBulkResult(null);
+    setBulkProgress(null);
+    setCurrentPage(1);
+  };
+
+  const handleDeviceFilter = (key, values) => {
+    if (isApplyingConfig) return;
+    setDeviceFilters(filters => ({ ...filters, [key]: values }));
+    resetDeviceSelection();
+  };
+
+  const handleDeviceSearch = (value) => {
+    if (isApplyingConfig) return;
+    setSearch(value);
+    resetDeviceSelection();
+  };
+
+  const handleSelectAll = (event) => {
+    if (isApplyingConfig) return;
+    const pageIds = currentDevices.map(device => device.id);
+    setSelectedIds(ids => event.target.checked ? [...new Set([...ids, ...pageIds])] : ids.filter(id => !pageIds.includes(id)));
+    setBulkResult(null);
   };
 
   const handleSelectDevice = (id) => {
-    if (selectedIds.includes(id)) {
-      setSelectedIds(selectedIds.filter(x => x !== id));
-    } else {
-      setSelectedIds([...selectedIds, id]);
-    }
+    if (isApplyingConfig) return;
+    setSelectedIds(ids => ids.includes(id) ? ids.filter(value => value !== id) : [...ids, id]);
+    setBulkResult(null);
   };
 
   const handlePresetChange = (presetId) => {
@@ -602,6 +651,7 @@ export default function AdminDashboard() {
   };
 
   const handleDeleteDevice = async (id) => {
+    if (isApplyingConfig) return;
     if (!window.confirm('Bạn có chắc chắn muốn xóa thiết bị này khỏi hệ thống Globy? (Nhấn đồng bộ lại sẽ tải lại nếu thiết bị vẫn tồn tại trên Xiaozhi)')) return;
     try {
       const res = await fetch(`/api/devices/${id}`, { method: 'DELETE' });
@@ -710,60 +760,38 @@ export default function AdminDashboard() {
     e.target.value = null;
   };
 
-  const handleApplyConfig = async (e) => {
-    e.preventDefault();
-    if (selectedIds.length === 0) {
-      showNotification('Vui lòng chọn ít nhất một thiết bị!', 'error');
+  const handleApplyConfig = async (event) => {
+    event.preventDefault();
+    if (isApplyingConfig || bulkController.current) return;
+    const allowed = new Set(filteredDevices.map(device => device.id));
+    const targetIds = [...new Set(selectedIds)].filter(id => allowed.has(id));
+    if (!targetIds.length) {
+      showNotification('Vui lòng chọn ít nhất một thiết bị phù hợp bộ lọc.', 'error');
       return;
     }
-
-    const payload = {
-      device_ids: selectedIds,
-      llm_model: llmModel,
-      language: language,
-      tts_voice: ttsVoice,
-      tts_speech_speed: ttsSpeechSpeed,
-      asr_speed: asrSpeed,
-      tts_pitch: ttsPitch,
-      mcp_endpoints: extensions,
-      character: characterPrompt
+    const config = {
+      llm_model: llmModel, language, tts_voice: ttsVoice, tts_speech_speed: ttsSpeechSpeed,
+      asr_speed: asrSpeed, tts_pitch: ttsPitch, mcp_endpoints: [...extensions], character: characterPrompt,
     };
-
-    showNotification('Đang đổ cấu hình lên Xiaozhi API...', 'info');
+    const controller = new AbortController();
+    bulkController.current = controller;
+    setIsApplyingConfig(true);
+    setBulkResult(null);
     try {
-      const res = await fetch('/api/devices/config', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-      });
-      const data = await res.json();
-      if (data.success) {
-        showNotification(`Đã cập nhật cấu hình thành công cho ${selectedIds.length} thiết bị.`);
-        fetchDevices();
-        setSelectedIds([]);
-      } else {
-        showNotification(data.message || 'Cập nhật thất bại.', 'error');
-      }
-    } catch (err) {
-      showNotification('Lỗi kết nối khi cập nhật cấu hình.', 'error');
+      const results = await runBulkConfig({ deviceIds: targetIds, config, signal: controller.signal,
+        onProgress: progress => { if (!controller.signal.aborted) setBulkProgress(progress); } });
+      if (controller.signal.aborted) return;
+      const succeeded = results.filter(result => result.success);
+      const failed = results.filter(result => !result.success);
+      setBulkResult({ succeeded: succeeded.length, failed });
+      setSelectedIds(failed.map(result => result.id));
+      showNotification(`Đã cập nhật ${succeeded.length}/${targetIds.length} thiết bị.${failed.length ? ` ${failed.length} thiết bị lỗi hoặc chưa xác nhận.` : ''}`, failed.length ? 'error' : 'success');
+      await fetchDevices();
+    } finally {
+      if (!controller.signal.aborted) setIsApplyingConfig(false);
+      if (bulkController.current === controller) bulkController.current = null;
     }
   };
-
-  const filteredDevices = devices.filter(d => 
-    (d.name && d.name.toLowerCase().includes(search.toLowerCase())) ||
-    (d.mac_address && d.mac_address.toLowerCase().includes(search.toLowerCase())) ||
-    (d.external_id && d.external_id.toLowerCase().includes(search.toLowerCase()))
-  ).sort((a, b) => {
-    if (a.status === 'online' && b.status !== 'online') return -1;
-    if (a.status !== 'online' && b.status === 'online') return 1;
-    return (a.name || '').localeCompare(b.name || '');
-  });
-
-  const devicesPerPage = 4;
-  const totalPages = Math.ceil(filteredDevices.length / devicesPerPage);
-  const indexOfLastDevice = currentPage * devicesPerPage;
-  const indexOfFirstDevice = indexOfLastDevice - devicesPerPage;
-  const currentDevices = filteredDevices.slice(indexOfFirstDevice, indexOfLastDevice);
 
   // Lists
   const models = [
@@ -836,72 +864,11 @@ export default function AdminDashboard() {
     return match ? match.name.split(' ')[0] : code;
   };
 
-  const getDevicePresetName = (d) => {
-    if (!d.current_voice && !d.ai_prompt_template) {
-      return 'Default';
-    }
-
-    const normalizeVoice = (id) => {
-      if (!id) return '';
-      if (id === 'vi-VN-HoaiMyNeural' || id === 'Vietnamese_kindhearted_girl') {
-        return 'vi_female';
-      }
-      if (id === 'vi-VN-NamMinhNeural' || id === 'Vietnamese_Serene_Man' || id === 'Vietnamese_gentle_boy') {
-        return 'vi_male';
-      }
-      return id.toLowerCase();
-    };
-
-    // Try to match with database presets
-    const match = presets.find(p => {
-      const pPrompt = (p.character || '').trim().toLowerCase();
-      const dPrompt = (d.ai_prompt_template || '').trim().toLowerCase();
-      
-      return (
-        p.language === d.current_language &&
-        normalizeVoice(p.tts_voice) === normalizeVoice(d.current_voice) &&
-        p.llm_model === d.llm_model &&
-        pPrompt === dPrompt
-      );
-    });
-
-    if (match) return match.name;
-
-    // Try to match with backup static presets
-    const backups = {
-      'english_lily': {
-        name: 'Lily (English)',
-        llm_model: 'qwen',
-        language: 'en',
-        tts_voice: 'zh_female_shuangkuaisisi_moon_bigtts'
-      },
-      'vietnamese_story': {
-        name: 'Truyện cổ tích',
-        llm_model: 'qwen',
-        language: 'vi',
-        tts_voice: 'Vietnamese_kindhearted_girl'
-      },
-      'bilingual_tutor': {
-        name: 'Gia sư song ngữ',
-        llm_model: 'qwen',
-        language: 'vi',
-        tts_voice: 'Vietnamese_kindhearted_girl'
-      }
-    };
-
-    for (const key in backups) {
-      const b = backups[key];
-      if (
-        b.language === d.current_language && 
-        normalizeVoice(b.tts_voice) === normalizeVoice(d.current_voice) && 
-        b.llm_model === d.llm_model
-      ) {
-        return b.name;
-      }
-    }
-
-    return 'Custom';
-  };
+  const getDevicePresetName = device => device.presetInfo?.name || 'Custom';
+  const filterOptions = useMemo(() => deviceFilterOptions(deviceRows, deviceFilters, search, {
+    voiceLabel: getVoiceDisplayName,
+    languageLabel: code => languages.find(lang => lang.code === code)?.name || code.toUpperCase(),
+  }), [deviceRows, deviceFilters, search, voices, languages]);
 
   const getQRLink = (mac) => {
     const cleanMac = (mac || '').replace(/[:-\s]/g, '').toLowerCase();
@@ -984,7 +951,7 @@ export default function AdminDashboard() {
           
           <button 
             onClick={handleSync} 
-            disabled={isSyncing} 
+            disabled={isSyncing || isApplyingConfig}
             style={{ background: 'linear-gradient(to right, #6366f1, #4f46e5)', color: 'white', padding: '10px 20px', borderRadius: '8px', display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 600, fontSize: '0.85rem' }}
           >
             <RefreshCw size={16} className={isSyncing ? 'spin' : ''} style={{ animation: isSyncing ? 'spin 1s linear infinite' : 'none' }} />
@@ -1935,21 +1902,44 @@ export default function AdminDashboard() {
                 type="text" 
                 placeholder="Tìm kiếm bằng Tên thiết bị, MAC address hoặc ID..." 
                 value={search}
-                onChange={e => setSearch(e.target.value)}
-                style={{ width: '100%', paddingLeft: '40px' }}
+                onChange={e => handleDeviceSearch(e.target.value)}
+                disabled={isApplyingConfig}
+                style={{ width: '100%', paddingLeft: '40px', paddingRight: activeFilterCount ? '76px' : '50px' }}
               />
+              <button type="button" aria-label="Bộ lọc thiết bị" title={showDeviceFilters ? 'Ẩn bộ lọc' : 'Hiện bộ lọc'}
+                aria-expanded={showDeviceFilters} aria-controls="admin-device-filters"
+                onClick={() => setShowDeviceFilters(value => !value)}
+                style={{ position: 'absolute', right: '8px', top: '5px', bottom: '5px', display: 'flex', alignItems: 'center', gap: '5px', padding: '3px 7px', background: showDeviceFilters || activeFilterCount ? 'var(--primary-glow)' : 'transparent', color: showDeviceFilters || activeFilterCount ? 'var(--primary)' : 'var(--text-muted)', border: 'none', borderRadius: '6px', cursor: 'pointer' }}>
+                <Filter size={18} />
+                {activeFilterCount > 0 && <span style={{ fontSize: '.68rem', fontWeight: 600 }}>{activeFilterCount}</span>}
+              </button>
             </div>
 
+            {showDeviceFilters && <DeviceFilters filters={deviceFilters} options={filterOptions}
+              onChange={handleDeviceFilter} onClear={() => { if (!isApplyingConfig) { setDeviceFilters(emptyDeviceFilters()); resetDeviceSelection(); } }} disabled={isApplyingConfig} />}
+            {(activeFilterCount > 0 || search || selectedIds.length > 0) && (
+              <div className="admin-filter-toolbar" aria-live="polite">
+                <span>Kết quả: {filteredDevices.length} / {devices.length} thiết bị</span>
+                <button type="button" disabled={isApplyingConfig || !filteredDevices.length} onClick={() => { setSelectedIds(filteredDevices.map(device => device.id)); setBulkResult(null); }}>
+                  Chọn toàn bộ {filteredDevices.length} kết quả
+                </button>
+                {selectedIds.length > 0 && <button type="button" disabled={isApplyingConfig} onClick={() => { setSelectedIds([]); setBulkResult(null); }}>Bỏ chọn tất cả</button>}
+              </div>
+            )}
+
             {/* Table Container */}
-            <div style={{ overflowX: 'auto', maxHeight: '460px', overflowY: 'auto', flex: 1 }}>
-              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.9rem' }}>
+            <div style={{ overflowX: 'auto', maxHeight: '460px', overflowY: 'auto', flex: 1, minHeight: '100px' }}>
+              <table data-testid="admin-devices-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.9rem' }}>
                 <thead>
                   <tr style={{ borderBottom: '1px solid var(--border-color)', color: 'var(--text-secondary)', position: 'sticky', top: 0, background: 'var(--bg-secondary)', zIndex: 1 }}>
                     <th style={{ padding: '12px', width: '40px' }}>
                       <input 
                         type="checkbox" 
+                        ref={selectPageRef}
+                        aria-label="Chọn thiết bị trên trang này"
                         onChange={handleSelectAll} 
-                        checked={filteredDevices.length > 0 && selectedIds.length === filteredDevices.length} 
+                        disabled={isApplyingConfig}
+                        checked={currentDevices.length > 0 && pageSelectedCount === currentDevices.length}
                       />
                     </th>
                     <th style={{ padding: '12px' }}>Thiết bị / Phần cứng</th>
@@ -1969,10 +1959,12 @@ export default function AdminDashboard() {
                   ) : (
                     currentDevices.map(d => {
                       return (
-                        <tr key={d.id} style={{ borderBottom: '1px solid rgba(255,255,255,0.03)', background: selectedIds.includes(d.id) ? 'rgba(99, 102, 241, 0.05)' : 'transparent' }}>
+                        <tr key={d.id} data-device-id={d.id} style={{ borderBottom: '1px solid rgba(255,255,255,0.03)', background: selectedSet.has(d.id) ? 'rgba(99, 102, 241, 0.05)' : 'transparent' }}>
                           <td style={{ padding: '12px' }}>
                             <input 
                               type="checkbox" 
+                              aria-label={`Chọn thiết bị ${d.name || d.external_id || d.id}`}
+                              disabled={isApplyingConfig}
                               checked={selectedIds.includes(d.id)}
                               onChange={() => handleSelectDevice(d.id)}
                             />
@@ -2087,6 +2079,7 @@ export default function AdminDashboard() {
                               </button>
                               <button 
                                 onClick={() => handleDeleteDevice(d.id)}
+                                disabled={isApplyingConfig}
                                 style={{ 
                                   background: 'transparent', 
                                   color: '#ef4444', 
@@ -2118,7 +2111,7 @@ export default function AdminDashboard() {
             {totalPages > 1 && (
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '16px', fontSize: '0.82rem' }}>
                 <span style={{ color: 'var(--text-muted)' }}>
-                  Trang {currentPage} / {totalPages} (Tổng {filteredDevices.length} thiết bị)
+                  Trang {visiblePage} / {totalPages} (Tổng {filteredDevices.length} thiết bị)
                 </span>
                 <div style={{ display: 'flex', gap: '8px' }}>
                   <button 
@@ -2150,6 +2143,19 @@ export default function AdminDashboard() {
               <Sliders size={20} style={{ color: '#6366f1' }} /> Đổ cấu hình AI hàng loạt
             </h3>
 
+            {(isApplyingConfig || bulkResult) && <div className="admin-bulk-status" role="status" aria-live="polite">
+              {isApplyingConfig ? <>
+                <div>Đang xử lý {bulkProgress?.completed || 0} / {bulkProgress?.total || 0} thiết bị</div>
+                <progress aria-label="Tiến độ đổ cấu hình" value={bulkProgress?.completed || 0} max={bulkProgress?.total || 1} />
+                <div>Thành công: {bulkProgress?.succeeded || 0} · Lỗi / chưa xác nhận: {bulkProgress?.failed || 0}</div>
+              </> : <>
+                <div>Thành công: {bulkResult.succeeded} · Lỗi / chưa xác nhận: {bulkResult.failed.length}</div>
+                {bulkResult.failed.length > 0 && <details><summary>Xem thiết bị lỗi</summary><ul>{bulkResult.failed.map(result => <li key={result.id}>
+                  {devices.find(device => device.id === result.id)?.name || result.id}: {result.message}
+                </li>)}</ul></details>}
+              </>}
+            </div>}
+
             {selectedIds.length === 0 ? (
               <div style={{ padding: '40px 20px', textAlign: 'center', border: '1px dashed var(--border-color)', borderRadius: '12px', color: 'var(--text-muted)', margin: 'auto 0' }}>
                 <Cpu size={32} style={{ margin: '0 auto 12px', strokeWidth: 1.5 }} />
@@ -2157,6 +2163,7 @@ export default function AdminDashboard() {
               </div>
             ) : (
               <form onSubmit={handleApplyConfig} style={{ display: 'flex', flexDirection: 'column', height: '100%', justifyContent: 'space-between', overflow: 'hidden' }}>
+                <fieldset disabled={isApplyingConfig} style={{ border: 0, padding: 0, margin: 0, display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0, overflow: 'hidden' }}>
                 <div className="custom-scroll" style={{ flex: 1, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '16px', paddingRight: '4px', marginBottom: '16px' }}>
                   <div style={{ background: 'rgba(99, 102, 241, 0.08)', border: '1px solid rgba(99, 102, 241, 0.2)', padding: '12px 16px', borderRadius: '8px', fontSize: '0.85rem' }}>
                     Đang thiết lập cho <strong>{selectedIds.length}</strong> thiết bị đã chọn.
@@ -2431,6 +2438,7 @@ export default function AdminDashboard() {
                 <button type="submit" style={{ background: 'linear-gradient(to right, #10b981, #059669)', color: 'white', padding: '14px', borderRadius: '8px', fontWeight: 600, display: 'flex', justifyContent: 'center', alignItems: 'center', gap: '8px', marginTop: '10px', width: '100%' }}>
                   <FileText size={18} /> Đổ cấu hình xuống Loa
                 </button>
+                </fieldset>
               </form>
             )}
           </div>
