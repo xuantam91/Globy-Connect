@@ -10,13 +10,14 @@ _database_dir = tempfile.TemporaryDirectory()
 os.environ["DATABASE_URL"] = "sqlite:///" + _database_dir.name + "/test.db"
 
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, text, event
 from openpyxl import Workbook
 
 from api.index import app
 from api.app.core.database import Base, engine, SessionLocal
-from api.app.models import Preset, Device
+from api.app.models import Preset, Device, SystemSetting
 from api.app.preset_ordering import migrate_preset_source
+from api.app.preset_catalog import CATALOG_KEY, refresh_catalog
 
 
 class PresetTests(unittest.TestCase):
@@ -145,6 +146,90 @@ class PresetTests(unittest.TestCase):
         self.assertEqual([p["name"] for p in self.rows()], ["B", "A", "JSON1", "JSON2", "CSV", "Excel", "Community"])
         self.assertTrue(all(p["source"] == "admin" for p in self.rows()[:-1]))
 
+    def test_summary_is_lightweight_and_detail_preserves_all_fields(self):
+        a = self.create("Teacher", character_prompt="Long prompt " * 1000)
+        full = self.rows()[0]
+        response = self.client.get("/api/presets?view=summary")
+        summary = response.json()["data"][0]
+        self.assertNotIn("character", summary)
+        self.assertNotIn("tts_pitch", summary)
+        self.assertLess(len(response.content), len(json.dumps(full)) / 4)
+        self.assertEqual(summary["id"], a)
+        self.assertEqual(self.client.get(f"/api/presets/{a}/detail").json()["data"], full)
+        self.assertEqual(self.client.get("/api/presets/999999/detail").status_code, 404)
+        self.assertEqual(self.client.get("/api/presets/template").status_code, 200)
+        self.assertEqual(response.headers["cache-control"], "no-store")
+
+    def test_cached_summary_uses_one_small_query_and_is_shared_between_sessions(self):
+        self.create("Teacher")
+        statements = []
+        def track(conn, cursor, statement, parameters, context, executemany):
+            statements.append(statement)
+        event.listen(engine, "before_cursor_execute", track)
+        try:
+            response = TestClient(app).get("/api/presets?view=summary")
+        finally:
+            event.remove(engine, "before_cursor_execute", track)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(statements), 1)
+        self.assertIn("system_settings", statements[0])
+        self.assertNotIn("character_prompt", statements[0])
+
+    def test_cache_matches_full_catalog_after_every_admin_mutation(self):
+        def check():
+            summary = self.client.get("/api/presets?view=summary").json()["data"]
+            expected = [{k: v for k, v in row.items() if k not in {"character", "tts_speech_speed", "asr_speed", "tts_pitch", "mcp_endpoints"}} for row in self.rows()]
+            self.assertEqual(summary, expected)
+        a, b = self.create("A"), self.create("B")
+        check()
+        self.client.post("/api/presets/reorder", json={"ordered_ids": [b, a]})
+        check()
+        self.client.post(f"/api/presets/{b}/set-default")
+        check()
+        self.client.put(f"/api/presets/{a}", json=dict(name="Renamed", llm_model="deepseek", language="vi", tts_voice="voice", character_prompt="Updated"))
+        check()
+        self.client.delete(f"/api/presets/{b}")
+        check()
+        self.client.post("/api/presets/import", files={"file": ("new.json", b'[{"name":"Imported"}]')})
+        check()
+        user = self.user()
+        self.client.post(f"/api/presets/{user}/promote")
+        check()
+
+    def test_cache_publication_rolls_back_with_the_mutation(self):
+        a = self.create("Original")
+        with SessionLocal() as db:
+            db.get(Preset, int(a)).name = "Uncommitted"
+            refresh_catalog(db)
+            db.rollback()
+        summary = self.client.get("/api/presets?view=summary").json()["data"]
+        self.assertEqual(summary[0]["name"], "Original")
+
+    def test_summary_cache_miss_populates_cache_without_changing_presets(self):
+        with SessionLocal() as db:
+            db.add(Preset(name="Legacy", source="admin"))
+            db.commit()
+        self.assertEqual(self.client.get("/api/presets?view=summary").json()["data"][0]["name"], "Legacy")
+        with SessionLocal() as db:
+            self.assertIsNotNone(db.get(SystemSetting, CATALOG_KEY))
+            self.assertEqual(db.query(Preset).count(), 1)
+            self.assertEqual(db.query(Preset).first().name, "Legacy")
+
+    def test_device_current_preset_keeps_exact_partial_and_voice_alias_matches(self):
+        self.create("Generic", tts_voice="Vietnamese_kindhearted_girl", language="vi", character_prompt="Different prompt")
+        a = self.create("Named Teacher", tts_voice="vi-VN-HoaiMyNeural", language="vi", character_prompt="Unique teacher prompt")
+        with SessionLocal() as db:
+            db.add(Device(external_id="match-device", mac_address="aa:bb:cc:dd:ee:ff", current_voice="Vietnamese_kindhearted_girl", current_language="vi", ai_prompt_template="Unique teacher prompt"))
+            db.commit()
+        url = "/api/devices/by-mac?mac=aabbccddeeff&include_preset=true"
+        self.assertEqual(self.client.get(url).json()["data"]["current_preset"]["id"], a)
+        with SessionLocal() as db:
+            db.query(Device).update({"ai_prompt_template": "Unique teacher prompt with extra context"})
+            db.commit()
+        self.assertEqual(self.client.get(url).json()["data"]["current_preset"]["id"], a)
+        # The old endpoint remains available without the extra matching query.
+        self.assertIsNone(self.client.get(url.replace("&include_preset=true", "")).json()["data"]["current_preset"])
+
     def test_qr_named_contribution_is_user_and_does_not_change_admin_order(self):
         a = self.create("Admin")
         with SessionLocal() as db:
@@ -155,6 +240,7 @@ class PresetTests(unittest.TestCase):
         self.assertEqual(res.status_code, 200, res.text)
         self.assertEqual(self.ids()[0], a)
         self.assertEqual(self.rows()[1]["source"], "user")
+        self.assertEqual([p["id"] for p in self.client.get("/api/presets?view=summary").json()["data"]], self.ids())
 
 
 class MigrationTests(unittest.TestCase):

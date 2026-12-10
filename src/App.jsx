@@ -1,20 +1,22 @@
-import React from 'react';
+import React, { lazy, Suspense } from 'react';
 import { BrowserRouter, Routes, Route } from 'react-router-dom';
-import Home from './pages/Home';
-import AdminDashboard from './pages/AdminDashboard';
-import QrLanding from './pages/QrLanding';
+const Home = lazy(() => import('./pages/Home'));
+const AdminDashboard = lazy(() => import('./pages/AdminDashboard'));
+const QrLanding = lazy(() => import('./pages/QrLanding'));
 
 export default function App() {
   return (
     <BrowserRouter>
-      <Routes>
-        <Route path="/" element={<Home />} />
-        <Route path="/admin" element={<AdminDashboard />} />
-        <Route path="/role" element={<QrLanding />} />
-        <Route path="/qr/:mac" element={<QrLanding />} />
-        {/* Fallback route */}
-        <Route path="*" element={<Home />} />
-      </Routes>
+      <Suspense fallback={<div className="route-loading" role="status">Đang mở trang…</div>}>
+        <Routes>
+          <Route path="/" element={<Home />} />
+          <Route path="/admin" element={<AdminDashboard />} />
+          <Route path="/role" element={<QrLanding />} />
+          <Route path="/qr/:mac" element={<QrLanding />} />
+          {/* Fallback route */}
+          <Route path="*" element={<Home />} />
+        </Routes>
+      </Suspense>
     </BrowserRouter>
   );
 }

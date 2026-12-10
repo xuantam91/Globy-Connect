@@ -89,3 +89,11 @@ npm run build
 ```
 
 Backend tests dùng database SQLite tạm và giả lập API thiết bị, không truy cập loa thật. Browser tests dùng Chromium với API fixtures để kiểm tra thao tác ở admin và QR trên màn hình di động; Vite tự chạy ở cổng 5187. Backend tests yêu cầu các thư viện trong `api/requirements.txt` đã được cài cho Python 3.12.
+
+## Tối ưu trang QR
+
+- Các trang Home, Admin và QR được tải riêng. Mở QR không tải mã quản trị hoặc thư viện quét camera.
+- QR dùng `/api/presets?view=summary`; prompt và thiết lập âm thanh đầy đủ được lấy từ `/api/presets/{id}/detail` khi mở tùy chỉnh nâng cao. `/api/presets` mặc định vẫn trả đầy đủ cho admin.
+- Danh sách rút gọn được cache trong `system_settings` với key `qr_preset_catalog_v1`, dùng chung giữa các instance. Cache được tạo khi cần và cập nhật trong cùng giao dịch với các thao tác tạo, sửa, xóa, nhập, sắp xếp, đặt mặc định, chuyển nguồn hoặc đóng góp từ QR. Nếu chỉnh trực tiếp database ngoài ứng dụng, cần xóa key cache này để lần đọc tiếp theo tạo lại.
+- Thông tin loa và danh sách cấu hình tải độc lập, có skeleton tại từng vùng, lỗi và nút thử lại riêng. Nút áp dụng chờ dữ liệu hợp lệ; tùy chỉnh nâng cao chờ đủ thiết lập gốc. Danh sách giọng chỉ tải khi mở tùy chỉnh nâng cao.
+- Các yêu cầu đọc dữ liệu có timeout 15 giây và hủy khi rời trang. Hiệu ứng skeleton tôn trọng cài đặt giảm chuyển động trên thiết bị. API thông tin loa, danh sách và chi tiết dùng `Cache-Control: no-store`; cache dữ liệu rút gọn được quản lý ở backend để tránh trình duyệt hiển thị thứ tự cũ.

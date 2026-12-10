@@ -1,4 +1,4 @@
-from fastapi import FastAPI, Depends, HTTPException, Query, UploadFile, File, BackgroundTasks
+from fastapi import FastAPI, Depends, HTTPException, Query, UploadFile, File, BackgroundTasks, Response
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 from sqlalchemy import select, func
@@ -47,6 +47,7 @@ from api.app.models import Device, XiaozhiAccount, Preset, SystemSetting
 from api.app.services.xiaozhi_service import XiaozhiService
 
 from api.app.preset_ordering import migrate_preset_source, ordered_presets, append_preset, group_key
+from api.app.preset_catalog import catalog_summaries, refresh_catalog, serialize_preset, match_device_preset
 
 # Upgrade existing SQLite/PostgreSQL tables before querying the new column.
 migrate_preset_source(engine)
@@ -446,7 +447,8 @@ def get_devices(db: Session = Depends(get_db)):
 
 
 @app.get("/api/devices/by-mac")
-def get_device_by_mac(mac: str = Query(...), db: Session = Depends(get_db)):
+def get_device_by_mac(response: Response, mac: str = Query(...), include_preset: bool = False, db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
     cleaned_mac = mac.replace(":", "").replace("-", "").strip().lower()
     formatted_mac = ":".join(cleaned_mac[i:i+2] for i in range(0, 12, 2)) if len(cleaned_mac) == 12 else cleaned_mac
     
@@ -471,6 +473,8 @@ def get_device_by_mac(mac: str = Query(...), db: Session = Depends(get_db)):
             "name": device.name,
             "status": device.status,
             "mac_address": device.mac_address,
+            "current_preset": match_device_preset(db, device) if include_preset else None,
+            "llm_model": device.llm_model,
             "current_language": device.current_language,
             "current_voice": device.current_voice,
             "ai_prompt_template": device.ai_prompt_template,
@@ -603,6 +607,7 @@ async def apply_qr_template(qr: QrApply, background_tasks: BackgroundTasks, db: 
                     gender=detect_gender(final_preset_name, qr.tts_voice)
                 )
                 append_preset(db, db_preset)
+                refresh_catalog(db)
                 db.commit()
     else:
         # 1. First search in Database Presets
@@ -868,31 +873,21 @@ async def get_xiaozhi_voices(db: Session = Depends(get_db)):
 
 # Presets APIs
 @app.get("/api/presets")
-def get_presets(db: Session = Depends(get_db)):
-    presets_db = ordered_presets(db)
-    res = []
-    for p in presets_db:
-        res.append({
-            "id": str(p.id),
-            "name": p.name,
-            "description": p.description,
-            "llm_model": p.llm_model,
-            "language": p.language,
-            "tts_voice": p.tts_voice,
-            "tts_speech_speed": p.tts_speech_speed,
-            "asr_speed": p.asr_speed,
-            "tts_pitch": p.tts_pitch,
-            "mcp_endpoints": json.loads(p.mcp_endpoints_json) if p.mcp_endpoints_json else ["2", "104"],
-            "character": p.character_prompt,
-            "icon": p.icon or "✨",
-            "version": p.version or 1,
-            "is_public": p.is_public,
-            "source": p.source or "admin",
-            "sort_order": p.sort_order or 0,
-            "is_default": p.is_default or False,
-            "gender": p.gender or "neutral"
-        })
-    return {"success": True, "data": res}
+def get_presets(response: Response, view: str = "full", db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    if view == "summary":
+        return {"success": True, "data": catalog_summaries(db)}
+    return {"success": True, "data": [serialize_preset(p) for p in ordered_presets(db)]}
+
+
+@app.get("/api/presets/{preset_id}/detail")
+def get_preset(preset_id: int, response: Response, db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    preset = db.get(Preset, preset_id)
+    if not preset:
+        raise HTTPException(status_code=404, detail="Preset not found")
+    return {"success": True, "data": serialize_preset(preset)}
+
 
 @app.post("/api/presets")
 def create_preset(p: PresetCreate, db: Session = Depends(get_db)):
@@ -914,6 +909,7 @@ def create_preset(p: PresetCreate, db: Session = Depends(get_db)):
         is_public=True
     )
     append_preset(db, db_preset)
+    refresh_catalog(db)
     db.commit()
     db.refresh(db_preset)
     return {"success": True, "id": db_preset.id}
@@ -943,6 +939,7 @@ def update_preset(preset_id: int, p: PresetCreate, db: Session = Depends(get_db)
     # Auto-increment version when edited
     db_preset.version = (db_preset.version or 1) + 1
     
+    refresh_catalog(db)
     db.commit()
     db.refresh(db_preset)
     return {
@@ -972,6 +969,7 @@ def delete_preset(preset_id: int, db: Session = Depends(get_db)):
     if not db_preset:
         return {"success": False, "message": "Preset not found"}
     db.delete(db_preset)
+    refresh_catalog(db)
     db.commit()
     return {"success": True}
 
@@ -993,6 +991,7 @@ def reorder_presets(body: PresetReorder, db: Session = Depends(get_db)):
         groups.setdefault(group_key(preset), []).append(preset)
     for index, preset in enumerate(p for variants in groups.values() for p in variants):
         preset.sort_order = index
+    refresh_catalog(db)
     db.commit()
     return {"success": True}
 
@@ -1005,6 +1004,7 @@ def promote_preset(preset_id: int, db: Session = Depends(get_db)):
         rows = ordered_presets(db)
         preset.source = "admin"
         preset.sort_order = max((p.sort_order or 0 for p in rows), default=-1) + 1
+        refresh_catalog(db)
         db.commit()
     return {"success": True}
 
@@ -1021,6 +1021,7 @@ def set_default_preset(preset_id: int, db: Session = Depends(get_db)):
     if not target:
         return {"success": False, "message": "Preset not found"}
     target.is_default = True
+    refresh_catalog(db)
     db.commit()
     return {"success": True, "default_preset_id": str(preset_id)}
 
@@ -1054,6 +1055,7 @@ async def import_presets(file: UploadFile = File(...), db: Session = Depends(get
                 )
                 append_preset(db, db_preset)
                 imported_count += 1
+            refresh_catalog(db)
             db.commit()
         except Exception as e:
             raise HTTPException(status_code=400, detail=f"Lỗi phân tích JSON: {str(e)}")
@@ -1098,6 +1100,7 @@ async def import_presets(file: UploadFile = File(...), db: Session = Depends(get
                 )
                 append_preset(db, db_preset)
                 imported_count += 1
+            refresh_catalog(db)
             db.commit()
         except Exception as e:
             raise HTTPException(status_code=400, detail=f"Lỗi phân tích CSV: {str(e)}")
@@ -1167,6 +1170,7 @@ async def import_presets(file: UploadFile = File(...), db: Session = Depends(get
                 )
                 append_preset(db, db_preset)
                 imported_count += 1
+            refresh_catalog(db)
             db.commit()
         except Exception as e:
             raise HTTPException(status_code=400, detail=f"Lỗi phân tích Excel (.xlsx): {str(e)}")

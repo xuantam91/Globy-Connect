@@ -3,6 +3,8 @@ import { useParams, useSearchParams, useNavigate } from 'react-router-dom';
 import { Globe, Mic, CheckCircle, RefreshCw, Cpu, Volume2, Sliders, Sun, Moon, ArrowLeft, Heart, Home, Sparkles, AlertTriangle } from 'lucide-react';
 
 import { groupPresets } from '../utils/presets';
+import { requestJson } from '../utils/request';
+import { QrSkeleton, QrLoadError } from '../components/QrLoading';
 
 export default function QrLanding() {
   const navigate = useNavigate();
@@ -21,6 +23,17 @@ export default function QrLanding() {
   const [success, setSuccess] = useState(false);
 
   const [presets, setPresets] = useState([]);
+  const [presetsLoading, setPresetsLoading] = useState(true);
+  const [presetsError, setPresetsError] = useState('');
+  const [deviceError, setDeviceError] = useState('');
+  const [customBaseId, setCustomBaseId] = useState('');
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [detailError, setDetailError] = useState('');
+  const [detailRetry, setDetailRetry] = useState(0);
+  const [voicesLoaded, setVoicesLoaded] = useState(false);
+  const [voicesLoading, setVoicesLoading] = useState(false);
+  const [voicesError, setVoicesError] = useState('');
+  const [voicesRetry, setVoicesRetry] = useState(0);
   const [selectedTemplate, setSelectedTemplate] = useState('');
   const [showAdvanced, setShowAdvanced] = useState(false);
 
@@ -56,20 +69,23 @@ export default function QrLanding() {
   });
 
   useEffect(() => {
-    const fetchVoices = async () => {
-      try {
-        const res = await fetch('/api/voices');
-        const data = await res.json();
-        if (data.success) {
-          if (data.languages) setLanguages(data.languages);
-          if (data.voices) setVoices(data.voices);
-        }
-      } catch (err) {
-        console.error('Failed to fetch voices:', err);
-      }
-    };
-    fetchVoices();
-  }, []);
+    if (selectedTemplate !== 'custom' || voicesLoaded) return;
+    const controller = new AbortController();
+    setVoicesLoading(true);
+    setVoicesError('');
+    requestJson('/api/voices', { signal: controller.signal }).then(data => {
+      if (controller.signal.aborted) return;
+      if (data.languages) setLanguages(data.languages);
+      if (data.voices) setVoices(data.voices);
+      setVoicesLoading(false);
+      setVoicesLoaded(true);
+    }).catch(() => {
+      if (!controller.signal.aborted) setVoicesError('Chưa tải được danh sách giọng. Đang dùng danh sách có sẵn.');
+    }).finally(() => {
+      if (!controller.signal.aborted) setVoicesLoading(false);
+    });
+    return () => controller.abort();
+  }, [selectedTemplate, voicesLoaded, voicesRetry]);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
@@ -98,25 +114,37 @@ export default function QrLanding() {
   }, []);
 
   useEffect(() => {
-    if (mac) fetchDeviceStatus();
-    fetchPresets();
+    const controller = new AbortController();
+    setDeviceInfo(null);
+    setSelectedTemplate('');
+    setCustomBaseId('');
+    fetchDeviceStatus(controller.signal);
+    fetchPresets(controller.signal);
+    return () => controller.abort();
   }, [mac]);
 
   useEffect(() => {
-    if (selectedTemplate && selectedTemplate !== 'custom') {
-      const activePreset = presets.find(p => String(p.id) === String(selectedTemplate));
-      if (activePreset) {
-        setLlmModel(activePreset.llm_model || 'qwen');
-        setLanguage(activePreset.language || 'en');
-        setTtsVoice(activePreset.tts_voice || '');
-        setTtsSpeechSpeed(activePreset.tts_speech_speed || 'normal');
-        setAsrSpeed(activePreset.asr_speed || 'slow');
-        setTtsPitch(activePreset.tts_pitch ?? 0);
-        setExtensions(activePreset.mcp_endpoints || ['2', '104']);
-        setCharacterPrompt(activePreset.character || '');
-      }
-    }
-  }, [selectedTemplate, presets]);
+    if (selectedTemplate !== 'custom' || !customBaseId) return;
+    const controller = new AbortController();
+    setDetailLoading(true);
+    setDetailError('');
+    requestJson(`/api/presets/${encodeURIComponent(customBaseId)}/detail`, { signal: controller.signal }).then(({ data: preset }) => {
+      if (controller.signal.aborted) return;
+      setLlmModel(preset.llm_model || 'qwen');
+      setLanguage(preset.language || 'en');
+      setTtsVoice(preset.tts_voice || '');
+      setTtsSpeechSpeed(preset.tts_speech_speed || 'normal');
+      setAsrSpeed(preset.asr_speed || 'slow');
+      setTtsPitch(preset.tts_pitch ?? 0);
+      setExtensions(preset.mcp_endpoints || ['2', '104']);
+      setCharacterPrompt(preset.character || '');
+    }).catch(error => {
+      if (!controller.signal.aborted) setDetailError(error.message);
+    }).finally(() => {
+      if (!controller.signal.aborted) setDetailLoading(false);
+    });
+    return () => controller.abort();
+  }, [selectedTemplate, customBaseId, detailRetry]);
 
   const toggleTheme = () => {
     const nextTheme = theme === 'dark' ? 'light' : 'dark';
@@ -124,33 +152,43 @@ export default function QrLanding() {
     localStorage.setItem('theme', nextTheme);
   };
 
-  const fetchDeviceStatus = async () => {
+  const fetchDeviceStatus = async (signal) => {
+    setLoading(true);
+    setDeviceError('');
     try {
-      setLoading(true);
-      const res = await fetch(`/api/devices/by-mac?mac=${encodeURIComponent(mac)}`);
-      const data = await res.json();
-      if (data.success) setDeviceInfo(data.data);
-    } catch (err) {
-      console.error('Failed to load device info:', err);
+      if (!mac) throw new Error('Thiếu mã thiết bị trong đường dẫn QR.');
+      const data = await requestJson(`/api/devices/by-mac?mac=${encodeURIComponent(mac)}&include_preset=true`, { signal });
+      if (!signal?.aborted) setDeviceInfo(data.data);
+    } catch (error) {
+      if (!signal?.aborted) setDeviceError(error.message);
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) setLoading(false);
     }
   };
 
-  const fetchPresets = async () => {
+  const fetchPresets = async (signal) => {
+    setPresetsLoading(true);
+    setPresetsError('');
     try {
-      const res = await fetch('/api/presets');
-      const data = await res.json();
-      if (data.success) {
-        setPresets(data.data);
-        if (data.data.length > 0 && !selectedTemplate) setSelectedTemplate(data.data[0].id);
-      }
-    } catch (err) {
-      console.error('Failed to load presets:', err);
+      const data = await requestJson('/api/presets?view=summary', { signal });
+      if (signal?.aborted) return;
+      setPresets(data.data);
+      setSelectedTemplate(selected => selected === 'custom' || data.data.some(p => String(p.id) === String(selected))
+        ? selected : data.data[0]?.id || '');
+    } catch (error) {
+      if (!signal?.aborted) setPresetsError(error.message);
+    } finally {
+      if (!signal?.aborted) setPresetsLoading(false);
     }
   };
+
+  const canApply = !applying && !loading && !!deviceInfo && !deviceError &&
+    (selectedTemplate === 'custom'
+      ? !detailLoading && !detailError && !!characterPrompt.trim() && !!ttsVoice && !!language && !!llmModel
+      : !presetsLoading && !presetsError && presets.some(p => String(p.id) === String(selectedTemplate)));
 
   const handleApply = async () => {
+    if (!canApply) return;
     setApplying(true);
     let payload = { mac_address: mac, template_id: selectedTemplate };
     if (selectedTemplate === 'custom') {
@@ -318,90 +356,6 @@ export default function QrLanding() {
   };
 
   // --- RENDER ---
-  if (loading) {
-    return (
-      <div style={{ ...s.page, justifyContent: 'center', alignItems: 'center', padding: '32px', textAlign: 'center' }}>
-        <style>{`
-          @keyframes sonarWave {
-            0% { transform: scale(0.8); opacity: 0.8; }
-            100% { transform: scale(2.2); opacity: 0; }
-          }
-          @keyframes iconPulse {
-            0%, 100% { transform: scale(1); }
-            50% { transform: scale(1.15); }
-          }
-        `}</style>
-
-        <div style={{ position: 'relative', width: '100px', height: '100px', display: 'flex', alignItems: 'center', justifyContent: 'center', marginBottom: '28px', margin: '0 auto 28px' }}>
-          {/* Sonar waves pulsing outward */}
-          <div style={{
-            position: 'absolute', width: '100%', height: '100%',
-            border: '2px solid var(--primary)',
-            borderRadius: '50%',
-            animation: 'sonarWave 2.4s infinite cubic-bezier(0.215, 0.610, 0.355, 1)'
-          }}></div>
-          <div style={{
-            position: 'absolute', width: '100%', height: '100%',
-            border: '2px solid #10b981',
-            borderRadius: '50%',
-            animation: 'sonarWave 2.4s infinite cubic-bezier(0.215, 0.610, 0.355, 1)',
-            animationDelay: '1.2s'
-          }}></div>
-          
-          {/* Center glowing speaker core */}
-          <div style={{
-            width: '56px', height: '56px',
-            background: 'linear-gradient(135deg, var(--primary), #10b981)',
-            borderRadius: '50%',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            zIndex: 2,
-            boxShadow: '0 4px 20px rgba(99,102,241,0.4)',
-            animation: 'iconPulse 1.8s infinite ease-in-out'
-          }}>
-            <Volume2 size={24} style={{ color: 'white' }} />
-          </div>
-        </div>
-
-        <h3 style={{ fontSize: '1.2rem', fontWeight: 800, marginBottom: '8px' }}>Đang Tìm Kiếm Thiết Bị...</h3>
-        <p style={{ color: 'var(--text-secondary)', fontSize: '0.85rem' }}>Đang thiết lập kênh truyền kết nối đến loa.</p>
-      </div>
-    );
-  }
-
-  if (!deviceInfo) {
-    return (
-      <div className="animated-fade-in" style={{ ...s.page, justifyContent: 'center', alignItems: 'center', padding: '32px', textAlign: 'center' }}>
-        <div style={{ background: 'rgba(239, 68, 68, 0.1)', border: '2px solid #ef4444', padding: '20px', borderRadius: '50%', marginBottom: '20px' }}>
-          <AlertTriangle size={56} style={{ stroke: '#ef4444' }} />
-        </div>
-        <h2 style={{ fontSize: '1.4rem', fontWeight: 800, marginBottom: '12px' }}>Không Tìm Thấy Loa ⚠️</h2>
-        <p style={{ color: 'var(--text-secondary)', marginBottom: '28px', fontSize: '0.9rem', lineHeight: 1.6, maxWidth: '320px', margin: '0 auto 28px' }}>
-          Loa có địa chỉ MAC <strong>{mac}</strong> chưa được đăng ký hoặc đồng bộ trên hệ thống Globy AI Connect.
-          <br /><br />
-          Vui lòng kiểm tra lại thiết bị hoặc truy cập trang quản trị để đồng bộ tài khoản Xiaozhi trước.
-        </p>
-        <button
-          onClick={() => navigate('/')}
-          style={{
-            background: 'linear-gradient(to right, #6366f1, #4f46e5)',
-            color: 'white',
-            border: 'none',
-            padding: '12px 24px',
-            borderRadius: '10px',
-            fontWeight: 700,
-            fontSize: '0.88rem',
-            cursor: 'pointer',
-            boxShadow: '0 4px 12px rgba(99,102,241,0.2)'
-          }}
-        >
-          Quay lại trang chủ
-        </button>
-      </div>
-    );
-  }
-
   if (applying) {
     return (
       <div className="animated-fade-in" style={{ ...s.page, justifyContent: 'center', alignItems: 'center', padding: '32px', textAlign: 'center' }}>
@@ -513,29 +467,6 @@ export default function QrLanding() {
     return map[code] || code;
   };
 
-  const getVoiceDisplayName = (voiceId) => {
-    if (!voiceId) return 'Chưa thiết lập';
-    for (const langKey in voices) {
-      const match = voices[langKey].find(v => v.id === voiceId);
-      if (match) return match.name;
-    }
-    const specialMappings = {
-      'Vietnamese_kindhearted_girl': 'Hoài Mỹ (Nữ)',
-      'Vietnamese_Serene_Man': 'Nam Minh (Nam)',
-      'vi-VN-HoaiMyNeural': 'Hoài Mỹ (Nữ)',
-      'vi-VN-NamMinhNeural': 'Nam Minh (Nam)'
-    };
-    if (specialMappings[voiceId]) return specialMappings[voiceId];
-    return voiceId;
-  };
-
-  const normalizeVoice = (id) => {
-    if (!id) return '';
-    if (id === 'vi-VN-HoaiMyNeural' || id === 'Vietnamese_kindhearted_girl') return 'vi_female';
-    if (id === 'vi-VN-NamMinhNeural' || id === 'Vietnamese_Serene_Man' || id === 'Vietnamese_gentle_boy') return 'vi_male';
-    return id.toLowerCase();
-  };
-
   const maskMacInText = (text) => {
     if (!text) return '';
     return text
@@ -549,59 +480,7 @@ export default function QrLanding() {
   const getDevicePresetInfo = () => {
     if (!deviceInfo) return { name: 'Chưa thiết lập', lang: '', gender: '', genderDisplay: '' };
 
-    const dPrompt = (deviceInfo.ai_prompt_template || '').trim().toLowerCase();
-    const dVoice = normalizeVoice(deviceInfo.current_voice);
-    const dLang = deviceInfo.current_language;
-    const dModel = deviceInfo.llm_model;
-
-    // Filter candidates matching language & voice
-    let candidates = presets.filter(p => p.language === dLang && normalizeVoice(p.tts_voice) === dVoice);
-
-    let matched = null;
-
-    if (candidates.length > 0) {
-      // 1. Exact prompt match
-      if (dPrompt) {
-        const exactMatches = candidates.filter(p => (p.character || '').trim().toLowerCase() === dPrompt);
-        if (exactMatches.length > 0) {
-          matched = exactMatches.find(p => !p.name.startsWith('User Config') && !p.name.startsWith('Cấu hình đóng góp')) || exactMatches[exactMatches.length - 1];
-        }
-      }
-
-      // 2. Substring/partial prompt match
-      if (!matched && dPrompt) {
-        const partialMatches = candidates.filter(p => {
-          const pPrompt = (p.character || '').trim().toLowerCase();
-          return pPrompt && (dPrompt.includes(pPrompt) || pPrompt.includes(dPrompt));
-        });
-        if (partialMatches.length > 0) {
-          matched = partialMatches.find(p => !p.name.startsWith('User Config') && !p.name.startsWith('Cấu hình đóng góp')) || partialMatches[partialMatches.length - 1];
-        }
-      }
-
-      // 3. Exact model match
-      if (!matched && dModel) {
-        matched = candidates.find(p => p.llm_model === dModel && !p.name.startsWith('User Config') && !p.name.startsWith('Cấu hình đóng góp')) || candidates.find(p => p.llm_model === dModel);
-      }
-
-      // 4. Prefer human-named preset over generic User Config
-      if (!matched) {
-        matched = candidates.find(p => !p.name.startsWith('User Config') && !p.name.startsWith('Cấu hình đóng góp'));
-      }
-
-      // 5. Fallback to latest candidate
-      if (!matched) {
-        matched = candidates[candidates.length - 1];
-      }
-    } else {
-      // If voice normalized match failed, try matching by prompt alone across all presets
-      if (dPrompt) {
-        const promptMatches = presets.filter(p => (p.character || '').trim().toLowerCase() === dPrompt);
-        if (promptMatches.length > 0) {
-          matched = promptMatches.find(p => !p.name.startsWith('User Config') && !p.name.startsWith('Cấu hình đóng góp')) || promptMatches[promptMatches.length - 1];
-        }
-      }
-    }
+    const matched = deviceInfo.current_preset;
 
     let cleanMac = (mac || '').replace(/[:-\s]/g, '');
     let macSuffix = cleanMac.length >= 4 ? cleanMac.slice(-4) : cleanMac;
@@ -644,7 +523,7 @@ export default function QrLanding() {
   const currentInfo = getDevicePresetInfo();
 
   return (
-    <div className="animated-fade-in" style={s.page}>
+    <div style={s.page}>
       {/* Sticky header */}
       <div style={{
         ...s.header,
@@ -695,15 +574,18 @@ export default function QrLanding() {
       </div>
 
       {/* Device info bar */}
-      <div style={s.deviceBar}>
+      <div style={s.deviceBar} aria-busy={loading}>
         <div>
           <div style={{ fontSize: '0.65rem', color: 'var(--text-muted)', textTransform: 'uppercase', fontWeight: 600, marginBottom: '2px' }}>Tên thiết bị</div>
-          <div style={s.deviceName}>{deviceInfo?.name || 'Loa thông minh'}</div>
+          <div style={s.deviceName}>{loading ? <QrSkeleton compact label="Đang tải thông tin loa" /> : deviceInfo?.name || 'Chưa có thông tin loa'}</div>
         </div>
         <span style={s.macLabel} title={`Full MAC: ${mac}`}>
           {mac ? (mac.length > 6 ? `...${mac.replace(/[:-\s]/g, '').slice(-4).toLowerCase()}` : mac) : ''}
         </span>
       </div>
+
+      {deviceError && <QrLoadError message={deviceError} onRetry={() => fetchDeviceStatus()} />}
+      {loading && <div style={{ margin: '0 16px 10px', padding: '6px 14px' }}><QrSkeleton compact label="Đang tải cấu hình đang dùng" /></div>}
 
       {/* Current Configuration Card */}
       {deviceInfo && (
@@ -740,8 +622,11 @@ export default function QrLanding() {
       {!isCustom ? (
         <>
           <div style={s.sectionTitle}>Chọn chế độ:</div>
-          <div style={s.scrollArea}>
-            {groups.map((group) => {
+          <div style={s.scrollArea} aria-busy={presetsLoading}>
+            {presetsLoading && <QrSkeleton cards={3} label="Đang tải danh sách cấu hình" />}
+            {presetsError && <QrLoadError message={presetsError} onRetry={() => fetchPresets()} />}
+            {!presetsLoading && !presetsError && groups.length === 0 && <p role="status">Chưa có cấu hình mẫu.</p>}
+            {!presetsLoading && !presetsError && groups.map((group) => {
               const hasGenderVariants = group.variants.length > 1;
               const isGroupSelected = group.variants.some(v => String(v.id) === String(selectedTemplate));
 
@@ -807,7 +692,12 @@ export default function QrLanding() {
         </>
       ) : (
         /* ADVANCED CUSTOM FORM */
-        <div className="animated-fade-in" style={{ ...s.scrollArea, padding: '12px 16px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
+        <div style={{ ...s.scrollArea, padding: '12px 16px' }} aria-busy={detailLoading}>
+          {detailLoading && <QrSkeleton label="Đang tải cấu hình chi tiết" />}
+          {detailError && <QrLoadError message={detailError} onRetry={() => setDetailRetry(value => value + 1)} />}
+          {voicesLoading && <p role="status" style={{ fontSize: '0.75rem' }}>Đang cập nhật danh sách giọng…</p>}
+          {voicesError && <QrLoadError message={voicesError} onRetry={() => setVoicesRetry(value => value + 1)} />}
+          <fieldset disabled={detailLoading || !!detailError} style={{ border: 0, padding: 0, margin: 0, minWidth: 0, display: detailLoading || detailError ? 'none' : 'flex', flexDirection: 'column', gap: '12px' }}>
           <div style={s.sectionTitle}>Tùy chỉnh cấu hình AI:</div>
 
           {/* Row 1: Language & Voice side-by-side */}
@@ -819,12 +709,14 @@ export default function QrLanding() {
                 const vl = voices[e.target.value] || [];
                 if (vl.length > 0) setTtsVoice(vl[0].id);
               }} style={{ padding: '10px', fontSize: '0.85rem', borderRadius: '10px' }}>
+                {!languages.some(l => l.code === language) && <option value={language}>{language.toUpperCase()}</option>}
                 {languages.map(l => <option key={l.code} value={l.code}>{l.name}</option>)}
               </select>
             </div>
             <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
               <label style={{ fontSize: '0.75rem', color: 'var(--text-secondary)', fontWeight: 600 }}>Giọng nói</label>
               <select value={ttsVoice} onChange={e => setTtsVoice(e.target.value)} style={{ padding: '10px', fontSize: '0.85rem', borderRadius: '10px' }}>
+                {ttsVoice && !(voices[language] || []).some(v => v.id === ttsVoice) && <option value={ttsVoice}>Giọng hiện tại</option>}
                 {(voices[language] || []).map(v => <option key={v.id} value={v.id}>{v.name}</option>)}
               </select>
             </div>
@@ -986,6 +878,7 @@ export default function QrLanding() {
             )}
           </div>
 
+          </fieldset>
         </div>
       )}
 
@@ -993,7 +886,12 @@ export default function QrLanding() {
       <div style={s.bottomBar}>
         <button
           onClick={() => {
-            if (!isCustom) setSelectedTemplate('custom');
+            if (!isCustom) {
+              setCustomBaseId(selectedTemplate);
+              setDetailError('');
+              setDetailLoading(!!selectedTemplate);
+              setSelectedTemplate('custom');
+            }
             else setSelectedTemplate(presets.length > 0 ? presets[0].id : '');
           }}
           style={s.advancedLink}
@@ -1001,7 +899,7 @@ export default function QrLanding() {
           <Sliders size={13} />
           {isCustom ? '← Quay lại cấu hình mẫu' : 'Tùy chỉnh nâng cao'}
         </button>
-        <button onClick={handleApply} disabled={applying} style={s.applyBtn(applying)}>
+        <button onClick={handleApply} disabled={!canApply} style={s.applyBtn(!canApply)}>
           {applying ? (
             <><RefreshCw size={18} style={{ animation: 'spin 1s linear infinite' }} /> Đang áp dụng...</>
           ) : (

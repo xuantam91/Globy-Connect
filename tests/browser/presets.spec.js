@@ -3,15 +3,26 @@ import { test, expect } from '@playwright/test';
 const preset = (id, name, extra = {}) => ({ id, name, source: 'admin', description: 'Teacher description', llm_model: 'qwen', language: 'en', gender: 'female', tts_voice: 'zh_female_shuangkuaisisi_moon_bigtts', character: 'Keep this original prompt', icon: '👩‍🏫', version: 6, is_default: false, asr_speed: 'slow', tts_speech_speed: 'fast', tts_pitch: 2, mcp_endpoints: ['2', '9'], ...extra });
 
 async function setup(page) {
-  const store = { rows: [preset('1', 'Teacher (Nữ)'), preset('2', 'Teacher (Nam)', { gender: 'male', tts_voice: 'zh_male_jingqiangkanye_moon_bigtts' }), preset('3', 'Story'), preset('4', 'Community', { source: 'user' })], writes: [], rejectReorder: false, errors: [] };
+  const store = { rows: [preset('1', 'Teacher (Nữ)'), preset('2', 'Teacher (Nam)', { gender: 'male', tts_voice: 'zh_male_jingqiangkanye_moon_bigtts' }), preset('3', 'Story'), preset('4', 'Community', { source: 'user' })], writes: [], requests: [], rejectReorder: false, errors: [] };
   page.on('pageerror', error => store.errors.push(error.message));
   await page.addInitScript(() => localStorage.setItem('admin_token', 'xiaozhi-admin-session-token'));
   await page.route('**/api/**', async route => {
     const req = route.request();
     const path = new URL(req.url()).pathname;
+    store.requests.push({ path, url: req.url(), method: req.method() });
     const body = req.method() === 'GET' ? null : req.postDataJSON();
     const reply = (data, status = 200) => route.fulfill({ status, json: data });
-    if (path === '/api/presets' && req.method() === 'GET') return reply({ success: true, data: store.rows });
+    if (path === '/api/presets' && req.method() === 'GET') {
+      await store.catalogGate;
+      if (store.failCatalog) return reply({ detail: 'Không tải được danh sách cấu hình' }, 503);
+      const summary = new URL(req.url()).searchParams.get('view') === 'summary';
+      return reply({ success: true, data: summary ? store.rows.map(p => Object.fromEntries(Object.entries(p).filter(([key]) => !['character', 'tts_speech_speed', 'asr_speed', 'tts_pitch', 'mcp_endpoints'].includes(key)))) : store.rows });
+    }
+    if (path.endsWith('/detail') && req.method() === 'GET') {
+      await store.detailGate;
+      if (store.failDetail) return reply({ detail: 'Không tải được cấu hình chi tiết' }, 503);
+      return reply({ success: true, data: store.rows.find(p => p.id === path.split('/')[3]) });
+    }
     if (path === '/api/presets/reorder') {
       store.writes.push({ path, body });
       if (store.rejectReorder) return reply({ detail: 'Danh sách đã thay đổi. Vui lòng tải lại.' }, 409);
@@ -38,7 +49,11 @@ async function setup(page) {
       store.rows = store.rows.filter(p => p.id !== path.split('/')[3]);
       return reply({ success: true });
     }
-    if (path.startsWith('/api/devices/by-mac')) return reply({ success: true, data: { name: 'Test speaker', mac_address: 'aa:bb:cc:dd:ee:ff', current_language: 'en', current_voice: store.rows[0].tts_voice, ai_prompt_template: store.rows[0].character } });
+    if (path.startsWith('/api/devices/by-mac')) {
+      await store.deviceGate;
+      if (store.failDevice) return reply({ detail: 'Không tải được thông tin loa' }, 503);
+      return reply({ success: true, data: { name: 'Test speaker', mac_address: 'aa:bb:cc:dd:ee:ff', current_language: 'en', current_voice: store.rows[0].tts_voice, ai_prompt_template: store.rows[0].character, current_preset: store.rows[0] } });
+    }
     if (path === '/api/settings') return reply({ success: true, data: {} });
     if (path === '/api/voices') return reply({ success: false }); // Use built-in voice lists.
     return reply({ success: true, data: [] });
@@ -156,4 +171,103 @@ test('copy preserves a legacy voice when switching to another language', async (
   await expect.poll(() => store.writes.length).toBe(1);
   expect(store.writes[0].body.language).toBe('zh');
   expect(store.writes[0].body.tts_voice).toBe('legacy_custom_voice');
+});
+
+test('QR shows its shell and skeletons before APIs; catalog loads independently of device', async ({ page }, testInfo) => {
+  const store = await setup(page);
+  let releaseDevice, releaseCatalog;
+  store.deviceGate = new Promise(resolve => { releaseDevice = resolve; });
+  store.catalogGate = new Promise(resolve => { releaseCatalog = resolve; });
+  const assets = [];
+  page.on('request', request => assets.push(request.url()));
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/role?mac=aabbccddeeff');
+  await expect(page.getByText('Thiết lập cấu hình AI', { exact: true })).toBeVisible();
+  await expect(page.getByRole('status', { name: 'Đang tải thông tin loa', exact: true })).toBeVisible();
+  await expect(page.getByRole('status', { name: 'Đang tải danh sách cấu hình', exact: true })).toBeVisible();
+  const apply = page.getByRole('button', { name: /Áp dụng cấu hình/ });
+  await expect(apply).toBeDisabled();
+  await page.screenshot({ path: testInfo.outputPath('qr-skeleton-mobile.png'), fullPage: true });
+  releaseCatalog();
+  await expect(page.locator('[data-preset-group]')).toHaveCount(3);
+  await expect(apply).toBeDisabled();
+  releaseDevice();
+  await expect(page.getByText('Test speaker', { exact: true })).toBeVisible();
+  await expect(apply).toBeEnabled();
+  expect(store.requests.some(r => r.path === '/api/voices' || r.path.endsWith('/detail'))).toBe(false);
+  expect(assets.some(url => /pages\/(AdminDashboard|Home)\.jsx|html5-qrcode/.test(url))).toBe(false);
+  expect(store.errors).toEqual([]);
+});
+
+test('device can finish before catalog without enabling Apply prematurely', async ({ page }) => {
+  const store = await setup(page);
+  let releaseCatalog;
+  store.catalogGate = new Promise(resolve => { releaseCatalog = resolve; });
+  await page.goto('/role?mac=aabbccddeeff');
+  await expect(page.getByText('Test speaker', { exact: true })).toBeVisible();
+  await expect(page.getByRole('status', { name: 'Đang tải danh sách cấu hình', exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: /Áp dụng cấu hình/ })).toBeDisabled();
+  releaseCatalog();
+  await expect(page.getByRole('button', { name: /Áp dụng cấu hình/ })).toBeEnabled();
+});
+
+test('QR requests full settings and voices only when advanced opens; applies exact full settings', async ({ page }) => {
+  const store = await setup(page);
+  let releaseDetail;
+  store.detailGate = new Promise(resolve => { releaseDetail = resolve; });
+  await page.goto('/role?mac=aabbccddeeff');
+  await expect(page.locator('[data-preset-group]')).toHaveCount(3);
+  await page.getByText('👨 Giọng Nam', { exact: true }).click();
+  expect(store.requests.some(r => r.path === '/api/voices' || r.path.endsWith('/detail'))).toBe(false);
+  await page.getByRole('button', { name: 'Tùy chỉnh nâng cao', exact: true }).click();
+  await expect(page.getByRole('status', { name: 'Đang tải cấu hình chi tiết', exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: /Áp dụng cấu hình/ })).toBeDisabled();
+  releaseDetail();
+  await expect(page.locator('textarea')).toHaveValue(store.rows[1].character);
+  await expect(page.getByRole('button', { name: /Áp dụng cấu hình/ })).toBeEnabled();
+  await page.getByRole('button', { name: /Áp dụng cấu hình/ }).click();
+  await expect.poll(() => store.writes.length).toBe(1);
+  const payload = store.writes[0].body;
+  expect(payload.template_id).toBe('custom');
+  for (const key of ['tts_voice', 'asr_speed', 'tts_speech_speed', 'tts_pitch', 'llm_model', 'language', 'mcp_endpoints']) expect(payload[key]).toEqual(store.rows[1][key]);
+  expect(payload.character).toBe(store.rows[1].character);
+  expect(store.requests.some(r => r.path === '/api/voices')).toBe(true);
+  expect(store.errors).toEqual([]);
+});
+
+for (const section of ['catalog', 'device', 'detail']) {
+  test(`QR ${section} failure can be retried and never permits incomplete Apply`, async ({ page }) => {
+    const store = await setup(page);
+    const key = section === 'catalog' ? 'failCatalog' : section === 'device' ? 'failDevice' : 'failDetail';
+    store[key] = true;
+    await page.goto('/role?mac=aabbccddeeff');
+    if (section === 'detail') {
+      await expect(page.locator('[data-preset-group]')).toHaveCount(3);
+      await page.getByRole('button', { name: 'Tùy chỉnh nâng cao', exact: true }).click();
+    }
+    const message = section === 'catalog' ? 'Không tải được danh sách cấu hình' : section === 'device' ? 'Không tải được thông tin loa' : 'Không tải được cấu hình chi tiết';
+    const error = page.getByRole('alert').filter({ hasText: message });
+    await expect(error).toBeVisible();
+    await expect(page.getByRole('button', { name: /Áp dụng cấu hình/ })).toBeDisabled();
+    store[key] = false;
+    await error.getByRole('button', { name: 'Thử lại' }).click();
+    await expect(error).toHaveCount(0);
+    await expect(page.getByRole('button', { name: /Áp dụng cấu hình/ })).toBeEnabled();
+    expect(store.writes).toHaveLength(0);
+    expect(store.errors).toEqual([]);
+  });
+}
+
+test('QR without MAC reports an error and skeleton respects reduced motion', async ({ page }) => {
+  const store = await setup(page);
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  let releaseCatalog;
+  store.catalogGate = new Promise(resolve => { releaseCatalog = resolve; });
+  await page.goto('/role');
+  await expect(page.getByRole('alert')).toContainText('Thiếu mã thiết bị');
+  await expect(page.locator('.qr-skeleton-line').first()).toHaveCSS('animation-name', 'none');
+  await expect(page.getByRole('button', { name: /Áp dụng cấu hình/ })).toBeDisabled();
+  releaseCatalog();
+  await expect(page.locator('[data-preset-group]')).toHaveCount(3);
+  await expect(page.getByRole('button', { name: /Áp dụng cấu hình/ })).toBeDisabled();
 });

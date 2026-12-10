@@ -31,8 +31,9 @@ def group_key(preset):
     return (preset.source or "admin", " ".join(name.split()), preset.language, preset.llm_model)
 
 
-def ordered_presets(db):
-    rows = db.scalars(select(Preset).order_by(Preset.sort_order.asc(), Preset.id.asc())).all()
+def ordered_presets(db, refresh=False):
+    rows = db.scalars(select(Preset).order_by(Preset.sort_order.asc(), Preset.id.asc())
+                      .execution_options(populate_existing=refresh)).all()
     groups = {}
     for source in ("admin", "user"):
         for preset in rows:
