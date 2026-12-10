@@ -4,11 +4,11 @@ const female = 'zh_female_shuangkuaisisi_moon_bigtts';
 const male = 'zh_male_jingqiangkanye_moon_bigtts';
 const preset = (id, name, extra = {}) => ({ id, name, source: 'admin', language: 'en', llm_model: 'deepseek', tts_voice: female, character: 'Current prompt', gender: 'female', description: 'Description', tts_speech_speed: 'normal', asr_speed: 'slow', tts_pitch: 0, mcp_endpoints: ['2'], ...extra });
 
-async function setup(page) {
+async function setup(page, options = {}) {
   const store = {
     presets: [preset('101', 'English Teacher (Nữ)'), preset('102', 'English Teacher (Nam)', { tts_voice: male, gender: 'male' }), preset('300', 'Target Teacher (Nữ)', { llm_model: 'qwen', character: 'Target prompt', tts_pitch: 2, tts_speech_speed: 'fast', mcp_endpoints: ['2', '9'] })],
     devices: Array.from({ length: 12 }, (_, i) => ({ id: i + 1, name: `Loa ${String(i + 1).padStart(2, '0')}`, external_id: `device-${i + 1}`, mac_address: `aa:bb:cc:dd:ee:${String(i + 1).padStart(2, '0')}`, status: 'online', board_name: i < 8 ? 'board-a' : 'board-b', account_id: i < 6 ? 1 : 2, account_label: 'Globy86', current_language: i === 4 ? 'vi' : 'en', current_voice: i === 2 ? male : female, llm_model: i % 2 ? 'qwen' : 'deepseek', ai_prompt_template: 'Current prompt', tts_speech_speed: 'normal', asr_speed: 'slow', tts_pitch: 0, mcp_endpoints: ['2'] })),
-    posts: [], errors: [], requests: [], failIds: new Set(), active: 0, maxActive: 0,
+    posts: [], methods: [], errors: [], requests: [], failIds: new Set(), active: 0, maxActive: 0, ...options,
   };
   store.devices[9] = { ...store.devices[9], current_voice: 'unknown-voice', ai_prompt_template: 'Custom prompt' };
   store.devices[11] = { ...store.devices[11], current_voice: '', ai_prompt_template: '' };
@@ -18,27 +18,44 @@ async function setup(page) {
     const req = route.request(), path = new URL(req.url()).pathname;
     store.requests.push(path);
     const reply = data => route.fulfill({ json: data });
-    if (path === '/api/devices' && req.method() === 'GET') return reply({ success: true, data: store.devices });
-    if (path === '/api/presets') return reply({ success: true, data: store.presets });
+    if (path === '/api/devices' && req.method() === 'GET') {
+      await store.devicesGate;
+      if (store.failDevices) return route.fulfill({ status: 503, json: { success: false, detail: 'Không tải được thiết bị' } });
+      const data = store.devices.map(d => {
+        const p = store.presets.find(p => p.language === d.current_language && p.llm_model === d.llm_model && p.tts_voice === d.current_voice && p.character === d.ai_prompt_template);
+        let presetInfo = !d.current_voice && !d.ai_prompt_template ? { key: 'default', name: 'Default' }
+          : p ? { key: `preset:${p.id}`, name: p.name, groupKey: 'group:["admin","English Teacher","en","deepseek"]', groupName: 'English Teacher', hasVariants: ['101', '102'].includes(p.id) }
+          : d.llm_model === 'qwen' && d.current_voice === female && d.current_language === 'en' ? { key: 'backup:lily', name: 'Lily (English)' } : { key: 'custom', name: 'Custom' };
+        const { ai_prompt_template, mcp_endpoints, tts_pitch, asr_speed, tts_speech_speed, ...summary } = d;
+        return { ...summary, presetInfo };
+      });
+      return reply({ success: true, data });
+    }
+    if (/^\/api\/devices\/\d+\/detail$/.test(path)) return reply({ success: true, data: store.devices.find(d => d.id === Number(path.split('/')[3])) });
+    if (path === '/api/presets') return reply({ success: true, data: new URL(req.url()).searchParams.get('view') === 'summary'
+      ? store.presets.map(({ character, mcp_endpoints, tts_pitch, asr_speed, tts_speech_speed, ...summary }) => summary) : store.presets });
+    if (/^\/api\/presets\/\d+\/detail$/.test(path)) return reply({ success: true, data: store.presets.find(p => p.id === path.split('/')[3]) });
     if (path === '/api/accounts') return reply({ success: true, data: [{ id: 1, label: 'Globy86' }, { id: 2, label: 'Globy86' }] });
     if (path === '/api/voices') return reply({ success: false });
     if (path === '/api/settings') return reply({ success: true, data: {} });
     if (path === '/api/devices/config') {
       const body = req.postDataJSON();
       store.posts.push(body);
+      store.methods.push(req.method());
       store.maxActive = Math.max(store.maxActive, ++store.active);
       await (store.gate || new Promise(resolve => setTimeout(resolve, 20)));
       store.active--;
       const id = body.device_ids[0];
       if (store.failIds.has(id)) return reply({ success: false, message: 'Token expired' });
       const d = store.devices.find(device => device.id === id);
-      Object.assign(d, { current_language: body.language, current_voice: body.tts_voice, llm_model: body.llm_model, ai_prompt_template: body.character, tts_pitch: body.tts_pitch, tts_speech_speed: body.tts_speech_speed, mcp_endpoints: body.mcp_endpoints });
+      const mapping = { language: 'current_language', tts_voice: 'current_voice', character: 'ai_prompt_template' };
+      Object.entries(body.changes || body).forEach(([key, value]) => { if (key !== 'device_ids') d[mapping[key] || key] = value; });
       return reply({ success: true, updated_count: 1 });
     }
     return reply({ success: true, data: [] });
   });
   await page.goto('/admin');
-  await expect(page.getByRole('heading', { name: 'Danh sách thiết bị (12)' })).toBeVisible();
+  if (options.awaitReady !== false) await expect(page.getByRole('heading', { name: 'Danh sách thiết bị (12)' })).toBeVisible();
   return store;
 }
 
@@ -52,6 +69,7 @@ async function choose(page, field, label) {
 }
 async function target(page) {
   await page.locator('select').filter({ has: page.locator('option[value="300"]') }).selectOption('300');
+  await page.getByRole('button', { name: 'Chọn tất cả thông số', exact: true }).click();
 }
 
 test('filters start hidden inside search icon and closing preserves active criteria', async ({ page }, testInfo) => {
@@ -177,7 +195,8 @@ test('bulk sends only the entire filtered selection, freezes controls, and repor
   release();
   await expect(page.locator('.admin-bulk-status')).toContainText('Thành công: 5 · Lỗi / chưa xác nhận: 1');
   expect(store.posts.map(body => body.device_ids[0]).sort()).toEqual([1, 2, 3, 4, 5, 6]);
-  expect(store.posts.every(body => body.device_ids.length === 1 && body.character === 'Target prompt' && body.tts_pitch === 2)).toBe(true);
+  expect(store.posts.every(body => body.device_ids.length === 1 && body.changes.character === 'Target prompt' && body.changes.tts_pitch === 2)).toBe(true);
+  expect(store.methods.every(method => method === 'PATCH')).toBe(true);
   expect(store.maxActive).toBe(2);
   await expect(page.getByText('Đang thiết lập cho 1 thiết bị đã chọn.')).toBeVisible();
   await page.locator('.admin-bulk-status summary').click();
@@ -188,6 +207,87 @@ test('bulk sends only the entire filtered selection, freezes controls, and repor
   await page.getByRole('button', { name: 'Đổ cấu hình xuống Loa', exact: true }).click();
   await expect(page.locator('.admin-bulk-status')).toContainText('Thành công: 1 · Lỗi / chưa xác nhận: 0');
   expect(store.posts.at(-1).device_ids).toEqual([3]);
-  expect(store.posts.at(-1).character).toBe('Target prompt');
+  expect(store.posts.at(-1).changes.character).toBe('Target prompt');
   expect(store.errors).toEqual([]);
+});
+
+test('initial loading is explicit, never shows false zero/empty, and only fetches needed APIs', async ({ page }, testInfo) => {
+  let release;
+  const devicesGate = new Promise(resolve => { release = resolve; });
+  const store = await setup(page, { devicesGate, awaitReady: false });
+  await expect(page.getByText('Đang tải danh sách thiết bị…', { exact: true })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Danh sách thiết bị (0)' })).toHaveCount(0);
+  await expect(page.getByText(/Không tìm thấy thiết bị nào/)).toHaveCount(0);
+  await page.screenshot({ path: testInfo.outputPath('admin-loading.png'), fullPage: true });
+  expect(store.requests.every(path => ['/api/devices', '/api/presets'].includes(path))).toBe(true);
+  release();
+  await expect(page.getByRole('heading', { name: 'Danh sách thiết bị (12)' })).toBeVisible();
+  expect(store.errors).toEqual([]);
+});
+
+test('loading failure has a working retry and never pretends the fleet is empty', async ({ page }) => {
+  const store = await setup(page, { failDevices: true, awaitReady: false });
+  await expect(page.getByRole('button', { name: 'Thử lại tải danh sách' })).toBeVisible();
+  await expect(page.getByText(/Không tìm thấy thiết bị nào/)).toHaveCount(0);
+  store.failDevices = false;
+  await page.getByRole('button', { name: 'Thử lại tải danh sách' }).click();
+  await expect(page.getByRole('heading', { name: 'Danh sách thiết bị (12)' })).toBeVisible();
+});
+
+test('preset fills values without selecting fields; model-only keeps each device other settings', async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 1600, height: 1000 });
+  await page.addInitScript(() => localStorage.setItem('theme', 'dark'));
+  const store = await setup(page);
+  await page.getByRole('checkbox', { name: 'Chọn thiết bị trên trang này', exact: true }).check();
+  const original = structuredClone(store.devices.slice(0, 4));
+  const apply = page.getByRole('button', { name: 'Đổ cấu hình xuống Loa', exact: true });
+  await expect(apply).toBeDisabled();
+  await page.getByRole('combobox', { name: 'Chọn preset làm nguồn giá trị' }).selectOption('300');
+  await expect(page.getByRole('combobox', { name: 'Giá trị Mô hình AI' })).toHaveValue('qwen');
+  await expect(apply).toBeDisabled();
+  await expect(page.getByRole('checkbox', { name: 'Thay đổi Ngôn ngữ', exact: true })).not.toBeChecked();
+  await page.getByRole('checkbox', { name: 'Thay đổi Mô hình AI', exact: true }).check();
+  await expect(apply).toBeEnabled();
+  await page.screenshot({ path: testInfo.outputPath('admin-selective-model.png'), fullPage: true });
+  await apply.click();
+  await expect(page.locator('.admin-bulk-status')).toContainText('Thành công: 4 · Lỗi / chưa xác nhận: 0');
+  expect(store.posts).toHaveLength(4);
+  expect(store.posts.every(body => JSON.stringify(body.changes) === '{"llm_model":"qwen"}')).toBe(true);
+  expect(store.devices.slice(0, 4)).toEqual(original.map(d => ({ ...d, llm_model: 'qwen' })));
+  expect(store.errors).toEqual([]);
+});
+
+test('language change never silently changes voice; advanced selection submits zero and empty extensions', async ({ page }) => {
+  const store = await setup(page);
+  await page.getByRole('checkbox', { name: 'Chọn thiết bị trên trang này', exact: true }).check();
+  await page.getByRole('checkbox', { name: 'Thay đổi Ngôn ngữ', exact: true }).check();
+  const voice = page.getByRole('combobox', { name: 'Giá trị Giọng nói', exact: true });
+  const beforeVoice = await voice.inputValue();
+  await page.getByRole('combobox', { name: 'Giá trị Ngôn ngữ', exact: true }).selectOption('zh');
+  await expect(voice).toHaveValue(beforeVoice);
+  await page.getByRole('button', { name: /Hiện cấu hình nâng cao/ }).click();
+  await page.getByRole('checkbox', { name: 'Thay đổi Cao độ', exact: true }).check();
+  await page.getByRole('spinbutton', { name: 'Giá trị Cao độ' }).fill('0');
+  await page.getByRole('checkbox', { name: 'Thay đổi Extensions', exact: true }).check();
+  await page.getByRole('checkbox', { name: 'Thời tiết', exact: true }).uncheck();
+  await page.getByRole('checkbox', { name: 'Cơ sở tri thức', exact: true }).uncheck();
+  await page.getByRole('button', { name: 'Đổ cấu hình xuống Loa', exact: true }).click();
+  await expect(page.locator('.admin-bulk-status')).toContainText('Thành công: 4 · Lỗi / chưa xác nhận: 0');
+  expect(store.posts.every(body => JSON.stringify(body.changes) === '{"language":"zh","tts_pitch":0,"mcp_endpoints":[]}')).toBe(true);
+  expect(store.devices[0].current_voice).toBe(female);
+  expect(store.devices[2].current_voice).toBe(male);
+});
+
+test('single-device details are lazy and every field still defaults to keep unchanged', async ({ page }) => {
+  const store = await setup(page);
+  expect(store.requests.some(path => /\/detail$/.test(path))).toBe(false);
+  await page.getByRole('checkbox', { name: 'Chọn thiết bị Loa 01', exact: true }).check();
+  await expect(page.getByRole('combobox', { name: 'Giá trị Mô hình AI' })).toHaveValue('deepseek');
+  expect(store.requests).toContain('/api/devices/1/detail');
+  await expect(page.getByRole('button', { name: 'Đổ cấu hình xuống Loa', exact: true })).toBeDisabled();
+  await page.getByRole('button', { name: 'Chọn tất cả thông số', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Đổ cấu hình xuống Loa', exact: true })).toBeEnabled();
+  await page.getByRole('button', { name: 'Bỏ chọn tất cả thông số', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Đổ cấu hình xuống Loa', exact: true })).toBeDisabled();
+  expect(store.posts).toHaveLength(0);
 });

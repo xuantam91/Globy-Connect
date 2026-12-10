@@ -1,15 +1,16 @@
 """Shared preset grouping, ordering and backwards-compatible schema migration."""
 import re
+from contextlib import nullcontext
 
 from sqlalchemy import inspect, select, text
 
 from api.app.models import Preset
 
 
-def migrate_preset_source(engine):
-    if not inspect(engine).has_table("presets"):
+def migrate_preset_source(engine, connection=None):
+    if not inspect(connection if connection is not None else engine).has_table("presets"):
         return
-    with engine.begin() as conn:
+    with (nullcontext(connection) if connection is not None else engine.begin()) as conn:
         # Serialize cold-start migrations on PostgreSQL.
         if engine.dialect.name == "postgresql":
             conn.execute(text("SELECT pg_advisory_xact_lock(710241)"))

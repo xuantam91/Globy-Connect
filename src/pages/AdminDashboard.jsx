@@ -1,6 +1,8 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { groupPresets, movePresetGroup } from '../utils/presets';
 import DeviceFilters from '../components/DeviceFilters';
+import BulkConfigEditor from '../components/BulkConfigEditor';
+import { requestJson, QR_LOAD_OPTIONS } from '../utils/request';
 import { emptyDeviceFilters, prepareDeviceRows, filterDeviceRows, deviceFilterOptions } from '../utils/deviceFilters';
 import { runBulkConfig } from '../utils/bulkConfig';
 import { useNavigate } from 'react-router-dom';
@@ -25,6 +27,15 @@ export default function AdminDashboard() {
     return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
   });
   const [devices, setDevices] = useState([]);
+  const [devicesLoading, setDevicesLoading] = useState(true);
+  const [devicesError, setDevicesError] = useState('');
+  const [deviceLoadSlow, setDeviceLoadSlow] = useState(false);
+  const deviceRequest = useRef(null);
+  const presetRequest = useRef(null);
+  const [presetsLoading, setPresetsLoading] = useState(true);
+  const [presetsError, setPresetsError] = useState('');
+  const [voicesRequested, setVoicesRequested] = useState(false);
+  const voicesFetched = useRef(false);
   const [search, setSearch] = useState('');
   const [deviceFilters, setDeviceFilters] = useState(emptyDeviceFilters);
   const [showDeviceFilters, setShowDeviceFilters] = useState(false);
@@ -52,7 +63,6 @@ export default function AdminDashboard() {
   const presetNameRef = useRef(null);
   const presetGroups = groupPresets(presets);
   const adminPresetGroups = presetGroups.filter(g => g.source === 'admin');
-  const [selectedPreset, setSelectedPreset] = useState('');
 
   // Supabase Configuration State
   const [supabaseUrl, setSupabaseUrl] = useState('');
@@ -69,7 +79,6 @@ export default function AdminDashboard() {
 
   // Pagination & Layout States
   const [currentPage, setCurrentPage] = useState(1);
-  const [showAdvancedOptions, setShowAdvancedOptions] = useState(false);
   // Admin Preset Creator Form State
   const [presetFormMode, setPresetFormMode] = useState('create'); // 'create' | 'edit'
   const [editingPresetId, setEditingPresetId] = useState(null);
@@ -88,24 +97,6 @@ export default function AdminDashboard() {
   const [showPresetAdvancedOptions, setShowPresetAdvancedOptions] = useState(false);
   const [showPresetVoiceSettings, setShowPresetVoiceSettings] = useState(true);
   const [viewingPreset, setViewingPreset] = useState(null);
-
-  // AI Configuration Form State
-  const [llmModel, setLlmModel] = useState('qwen');
-  const [language, setLanguage] = useState('en');
-  const [ttsVoice, setTtsVoice] = useState('zh_female_shuangkuaisisi_moon_bigtts');
-  const [ttsSpeechSpeed, setTtsSpeechSpeed] = useState('normal'); // slow | normal | fast
-  
-  // Voice Settings (Sliders)
-  const [asrSpeed, setAsrSpeed] = useState('slow'); // slow | normal | fast
-  const [ttsPitch, setTtsPitch] = useState(0); // -2 (Low), 0 (Standard), 2 (High)
-  const [showVoiceSettings, setShowVoiceSettings] = useState(true);
-
-  // Extensions (Weather: 2, Music: 9, Knowledge base: 104)
-  const [extensions, setExtensions] = useState(['2', '104']); // Default: music (9) is unchecked
-
-  const [characterPrompt, setCharacterPrompt] = useState(
-    `Your name is Lily. You are a friendly, patient, and native English teacher.\nSpeak in short, clear, and simple sentences.\nAlways keep the conversation going with a follow-up question.`
-  );
 
   // Status message
   const [notification, setNotification] = useState(null);
@@ -138,35 +129,36 @@ export default function AdminDashboard() {
   const activeFilterCount = Object.values(deviceFilters).filter(values => values.length > 0).length;
   const pageSelectedCount = currentDevices.filter(device => selectedSet.has(device.id)).length;
 
-  useEffect(() => () => bulkController.current?.abort(), []);
+  useEffect(() => () => { bulkController.current?.abort(); deviceRequest.current?.abort(); presetRequest.current?.abort(); }, []);
+  useEffect(() => {
+    if (!devicesLoading) { setDeviceLoadSlow(false); return; }
+    const timer = setTimeout(() => setDeviceLoadSlow(true), 8000);
+    return () => clearTimeout(timer);
+  }, [devicesLoading]);
   useEffect(() => { setCurrentPage(page => Math.min(page, totalPages)); }, [totalPages]);
   useEffect(() => {
     if (selectPageRef.current) selectPageRef.current.indeterminate = pageSelectedCount > 0 && pageSelectedCount < currentDevices.length;
   }, [pageSelectedCount, currentDevices.length, activeTab]);
   useEffect(() => {
-    if (isApplyingConfig) return;
+    if (isApplyingConfig || devicesLoading || devicesError) return;
     const allowed = new Set(filteredDevices.map(device => device.id));
     setSelectedIds(ids => {
       const kept = ids.filter(id => allowed.has(id));
       return kept.length === ids.length ? ids : kept;
     });
-  }, [filteredDevices, isApplyingConfig]);
+  }, [filteredDevices, isApplyingConfig, devicesLoading, devicesError]);
 
   useEffect(() => {
-    const fetchVoices = async () => {
-      try {
-        const res = await fetch('/api/voices');
-        const data = await res.json();
-        if (data.success) {
-          if (data.languages) setLanguages(data.languages);
-          if (data.voices) setVoices(data.voices);
-        }
-      } catch (err) {
-        console.error('Failed to fetch voices:', err);
-      }
-    };
-    fetchVoices();
-  }, []);
+    if ((!voicesRequested && activeTab !== 'presets') || voicesFetched.current) return;
+    const controller = new AbortController();
+    requestJson('/api/voices', { signal: controller.signal }).then(data => {
+      if (controller.signal.aborted) return;
+      if (data.languages) setLanguages(data.languages);
+      if (data.voices) setVoices(data.voices);
+      voicesFetched.current = true;
+    }).catch(() => {});
+    return () => controller.abort();
+  }, [voicesRequested, activeTab]);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
@@ -196,48 +188,14 @@ export default function AdminDashboard() {
 
   useEffect(() => {
     fetchDevices();
-    fetchAccounts();
-    fetchPresets();
-    fetchSettings();
+    fetchPresets('summary');
   }, []);
 
-  // Autofill form if exactly one device is selected
   useEffect(() => {
-    if (isApplyingConfig || bulkResult) return;
-    if (selectedIds.length === 1) {
-      const d = devices.find(x => x.id === selectedIds[0]);
-      if (d) {
-        setLlmModel(d.llm_model || 'qwen');
-        setLanguage(d.current_language || 'en');
-        setTtsVoice(d.current_voice || '');
-        setTtsSpeechSpeed(d.tts_speech_speed || 'normal');
-        setAsrSpeed(d.asr_speed || 'slow');
-        setTtsPitch(d.tts_pitch !== undefined ? d.tts_pitch : 0);
-        
-        let mcpList = ['2', '104'];
-        try {
-          if (d.mcp_endpoints_json) {
-            mcpList = JSON.parse(d.mcp_endpoints_json);
-          } else if (d.mcp_endpoints) {
-            mcpList = d.mcp_endpoints;
-          }
-        } catch(e) {}
-        setExtensions(mcpList);
-        setCharacterPrompt(d.ai_prompt_template || '');
-        
-        // Find matching preset based on character prompt, voice and language
-        const dPrompt = (d.ai_prompt_template || '').trim().toLowerCase();
-        let matched = presets.find(p => {
-          const pPrompt = (p.character || '').trim().toLowerCase();
-          return p.tts_voice === d.current_voice && p.language === d.current_language && pPrompt && dPrompt && pPrompt === dPrompt;
-        });
-        if (!matched) {
-          matched = presets.find(p => p.tts_voice === d.current_voice && p.language === d.current_language);
-        }
-        setSelectedPreset(matched ? matched.id : ''); 
-      }
-    }
-  }, [selectedIds, devices, presets, isApplyingConfig, bulkResult]);
+    if (activeTab === 'accounts') fetchAccounts();
+    if (activeTab === 'settings') fetchSettings();
+    if (activeTab === 'presets') fetchPresets('full');
+  }, [activeTab]);
 
   const getAccountRole = (token) => {
     if (!token) return 'user';
@@ -269,14 +227,18 @@ export default function AdminDashboard() {
   };
 
   const fetchDevices = async () => {
+    deviceRequest.current?.abort();
+    const controller = new AbortController();
+    deviceRequest.current = controller;
+    setDevicesLoading(true);
+    setDevicesError('');
     try {
-      const res = await fetch('/api/devices');
-      const data = await res.json();
-      if (data.success) {
-        setDevices(data.data);
-      }
-    } catch (err) {
-      console.error('Failed to fetch devices:', err);
+      const data = await requestJson('/api/devices?view=summary', { ...QR_LOAD_OPTIONS, signal: controller.signal });
+      if (!controller.signal.aborted) setDevices(data.data);
+    } catch (error) {
+      if (!controller.signal.aborted) setDevicesError(error.message);
+    } finally {
+      if (!controller.signal.aborted) setDevicesLoading(false);
     }
   };
 
@@ -366,15 +328,19 @@ export default function AdminDashboard() {
     }
   };
 
-  const fetchPresets = async () => {
+  const fetchPresets = async (view = 'full') => {
+    presetRequest.current?.abort();
+    const controller = new AbortController();
+    presetRequest.current = controller;
+    setPresetsLoading(true);
+    setPresetsError('');
     try {
-      const res = await fetch('/api/presets');
-      const data = await res.json();
-      if (data.success) {
-        setPresets(data.data);
-      }
-    } catch (err) {
-      console.error('Failed to fetch presets:', err);
+      const data = await requestJson(`/api/presets${view === 'summary' ? '?view=summary' : ''}`, { ...QR_LOAD_OPTIONS, signal: controller.signal });
+      if (!controller.signal.aborted) setPresets(data.data);
+    } catch (error) {
+      if (!controller.signal.aborted) setPresetsError(error.message);
+    } finally {
+      if (!controller.signal.aborted) setPresetsLoading(false);
     }
   };
 
@@ -429,31 +395,6 @@ export default function AdminDashboard() {
     if (isApplyingConfig) return;
     setSelectedIds(ids => ids.includes(id) ? ids.filter(value => value !== id) : [...ids, id]);
     setBulkResult(null);
-  };
-
-  const handlePresetChange = (presetId) => {
-    setSelectedPreset(presetId);
-    if (presetId) {
-      const p = presets.find(x => x.id === presetId);
-      if (p) {
-        setLlmModel(p.llm_model);
-        setLanguage(p.language);
-        setTtsVoice(p.tts_voice);
-        setTtsSpeechSpeed(p.tts_speech_speed);
-        setAsrSpeed(p.asr_speed);
-        setTtsPitch(p.tts_pitch);
-        setExtensions(p.mcp_endpoints);
-        setCharacterPrompt(p.character);
-      }
-    }
-  };
-
-  const handleExtensionToggle = (id) => {
-    if (extensions.includes(id)) {
-      setExtensions(extensions.filter(x => x !== id));
-    } else {
-      setExtensions([...extensions, id]);
-    }
   };
 
   const handleAddAccount = async (e) => {
@@ -760,25 +701,21 @@ export default function AdminDashboard() {
     e.target.value = null;
   };
 
-  const handleApplyConfig = async (event) => {
+  const handleApplyConfig = async (event, changes) => {
     event.preventDefault();
-    if (isApplyingConfig || bulkController.current) return;
+    if (isApplyingConfig || bulkController.current || devicesLoading || devicesError || !changes || !Object.keys(changes).length) return;
     const allowed = new Set(filteredDevices.map(device => device.id));
     const targetIds = [...new Set(selectedIds)].filter(id => allowed.has(id));
     if (!targetIds.length) {
       showNotification('Vui lòng chọn ít nhất một thiết bị phù hợp bộ lọc.', 'error');
       return;
     }
-    const config = {
-      llm_model: llmModel, language, tts_voice: ttsVoice, tts_speech_speed: ttsSpeechSpeed,
-      asr_speed: asrSpeed, tts_pitch: ttsPitch, mcp_endpoints: [...extensions], character: characterPrompt,
-    };
     const controller = new AbortController();
     bulkController.current = controller;
     setIsApplyingConfig(true);
     setBulkResult(null);
     try {
-      const results = await runBulkConfig({ deviceIds: targetIds, config, signal: controller.signal,
+      const results = await runBulkConfig({ deviceIds: targetIds, changes, signal: controller.signal,
         onProgress: progress => { if (!controller.signal.aborted) setBulkProgress(progress); } });
       if (controller.signal.aborted) return;
       const succeeded = results.filter(result => result.success);
@@ -1281,7 +1218,7 @@ export default function AdminDashboard() {
             </div>
 
             <div style={{ flex: 1, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '12px', paddingRight: '4px', maxHeight: '520px' }}>
-              {presets.length === 0 ? (
+              {presetsLoading ? <div role="status" className="admin-device-refresh"><RefreshCw size={16} className="admin-loading-spin" /> Đang tải preset…</div> : presetsError ? <div role="alert">{presetsError}<button type="button" onClick={() => fetchPresets('full')}>Thử lại</button></div> : presets.length === 0 ? (
                 <div style={{ padding: '40px 20px', textAlign: 'center', border: '1px dashed var(--border-color)', borderRadius: '12px', color: 'var(--text-muted)' }}>
                   <Layers size={32} style={{ margin: '0 auto 12px', strokeWidth: 1.5 }} />
                   <p>Chưa có Preset nào. Hãy tạo mới bên phải hoặc nhập từ Excel/JSON.</p>
@@ -1884,12 +1821,12 @@ export default function AdminDashboard() {
         </div>
       ) : (
         /* MAIN DASHBOARD & BULK CONFIG TAB */
-        <div style={{ display: 'grid', gridTemplateColumns: '7fr 5fr', gap: '32px' }}>
+        <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 7fr) minmax(0, 5fr)', gap: '32px' }}>
           
           {/* LEFT: Devices List */}
           <div className="glass-panel" style={{ padding: '24px', display: 'flex', flexDirection: 'column', height: '680px', justifyContent: 'space-between' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '20px' }}>
-              <h3 style={{ fontSize: '1.25rem', fontWeight: 600 }}>Danh sách thiết bị ({filteredDevices.length})</h3>
+              <h3 style={{ fontSize: '1.25rem', fontWeight: 600 }}>Danh sách thiết bị ({!devices.length && devicesLoading ? 'Đang tải…' : !devices.length && devicesError ? 'Chưa tải được' : filteredDevices.length})</h3>
               <div style={{ display: 'flex', gap: '8px', color: 'var(--text-secondary)', fontSize: '0.875rem' }}>
                 <span>Đã chọn: <strong style={{ color: 'var(--primary)' }}>{selectedIds.length}</strong> thiết bị</span>
               </div>
@@ -1903,7 +1840,7 @@ export default function AdminDashboard() {
                 placeholder="Tìm kiếm bằng Tên thiết bị, MAC address hoặc ID..." 
                 value={search}
                 onChange={e => handleDeviceSearch(e.target.value)}
-                disabled={isApplyingConfig}
+                disabled={isApplyingConfig || !devices.length && devicesLoading}
                 style={{ width: '100%', paddingLeft: '40px', paddingRight: activeFilterCount ? '76px' : '50px' }}
               />
               <button type="button" aria-label="Bộ lọc thiết bị" title={showDeviceFilters ? 'Ẩn bộ lọc' : 'Hiện bộ lọc'}
@@ -1920,13 +1857,15 @@ export default function AdminDashboard() {
             {(activeFilterCount > 0 || search || selectedIds.length > 0) && (
               <div className="admin-filter-toolbar" aria-live="polite">
                 <span>Kết quả: {filteredDevices.length} / {devices.length} thiết bị</span>
-                <button type="button" disabled={isApplyingConfig || !filteredDevices.length} onClick={() => { setSelectedIds(filteredDevices.map(device => device.id)); setBulkResult(null); }}>
+                <button type="button" disabled={isApplyingConfig || devicesLoading || !!devicesError || !filteredDevices.length} onClick={() => { setSelectedIds(filteredDevices.map(device => device.id)); setBulkResult(null); }}>
                   Chọn toàn bộ {filteredDevices.length} kết quả
                 </button>
                 {selectedIds.length > 0 && <button type="button" disabled={isApplyingConfig} onClick={() => { setSelectedIds([]); setBulkResult(null); }}>Bỏ chọn tất cả</button>}
               </div>
             )}
 
+            {devices.length > 0 && devicesLoading && <div className="admin-device-refresh" role="status"><RefreshCw size={13} className="admin-loading-spin" /> Đang cập nhật danh sách…</div>}
+            {devices.length > 0 && devicesError && <div className="admin-device-refresh" role="alert">{devicesError}<button type="button" onClick={() => fetchDevices()}>Thử lại tải danh sách</button></div>}
             {/* Table Container */}
             <div style={{ overflowX: 'auto', maxHeight: '460px', overflowY: 'auto', flex: 1, minHeight: '100px' }}>
               <table data-testid="admin-devices-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.9rem' }}>
@@ -1938,7 +1877,7 @@ export default function AdminDashboard() {
                         ref={selectPageRef}
                         aria-label="Chọn thiết bị trên trang này"
                         onChange={handleSelectAll} 
-                        disabled={isApplyingConfig}
+                        disabled={isApplyingConfig || devicesLoading || !!devicesError}
                         checked={currentDevices.length > 0 && pageSelectedCount === currentDevices.length}
                       />
                     </th>
@@ -1950,7 +1889,15 @@ export default function AdminDashboard() {
                   </tr>
                 </thead>
                 <tbody>
-                  {currentDevices.length === 0 ? (
+                  {devicesLoading && !devices.length ? (
+                    <tr><td colSpan="6"><div className="admin-devices-loading" role="status">
+                      <RefreshCw size={24} className="admin-loading-spin" />
+                      <strong>Đang tải danh sách thiết bị…</strong>
+                      <span>{deviceLoadSlow ? 'Lần kết nối đầu có thể mất thêm thời gian. Vui lòng giữ trang mở.' : 'Đang lấy thông tin loa và cấu hình hiện tại.'}</span>
+                    </div></td></tr>
+                  ) : devicesError && !devices.length ? (
+                    <tr><td colSpan="6"><div className="admin-devices-loading" role="alert"><span>{devicesError}</span><button type="button" onClick={() => fetchDevices()}>Thử lại tải danh sách</button></div></td></tr>
+                  ) : currentDevices.length === 0 ? (
                     <tr>
                       <td colSpan="6" style={{ padding: '32px', textAlign: 'center', color: 'var(--text-muted)' }}>
                         Không tìm thấy thiết bị nào. Vui lòng thử đồng bộ hoặc thay đổi bộ lọc.
@@ -1964,7 +1911,7 @@ export default function AdminDashboard() {
                             <input 
                               type="checkbox" 
                               aria-label={`Chọn thiết bị ${d.name || d.external_id || d.id}`}
-                              disabled={isApplyingConfig}
+                              disabled={isApplyingConfig || devicesLoading || !!devicesError}
                               checked={selectedIds.includes(d.id)}
                               onChange={() => handleSelectDevice(d.id)}
                             />
@@ -2162,284 +2109,11 @@ export default function AdminDashboard() {
                 <p>Hãy chọn một hoặc nhiều thiết bị ở danh sách bên trái để bắt đầu cấu hình.</p>
               </div>
             ) : (
-              <form onSubmit={handleApplyConfig} style={{ display: 'flex', flexDirection: 'column', height: '100%', justifyContent: 'space-between', overflow: 'hidden' }}>
-                <fieldset disabled={isApplyingConfig} style={{ border: 0, padding: 0, margin: 0, display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0, overflow: 'hidden' }}>
-                <div className="custom-scroll" style={{ flex: 1, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '16px', paddingRight: '4px', marginBottom: '16px' }}>
-                  <div style={{ background: 'rgba(99, 102, 241, 0.08)', border: '1px solid rgba(99, 102, 241, 0.2)', padding: '12px 16px', borderRadius: '8px', fontSize: '0.85rem' }}>
-                    Đang thiết lập cho <strong>{selectedIds.length}</strong> thiết bị đã chọn.
-                  </div>
-
-                  {selectedIds.length === 1 && (
-                    <div style={{
-                      background: 'rgba(255, 255, 255, 0.01)',
-                      border: '1px dashed var(--border-color)',
-                      padding: '12px 16px',
-                      borderRadius: '8px',
-                      fontSize: '0.82rem',
-                      display: 'flex',
-                      flexDirection: 'column',
-                      gap: '6px'
-                    }}>
-                      <div style={{ fontWeight: 600, color: 'var(--primary)', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                        <Volume2 size={14} /> Cấu hình hiện tại của loa:
-                      </div>
-                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '4px 12px', color: 'var(--text-secondary)', marginTop: '2px' }}>
-                        <div>Mô hình: <strong style={{ color: 'var(--text-primary)' }}>{(devices.find(x => x.id === selectedIds[0])?.llm_model || 'qwen').toUpperCase()}</strong></div>
-                        <div>Ngôn ngữ: <strong style={{ color: 'var(--text-primary)' }}>{getLangDisplayName(devices.find(x => x.id === selectedIds[0])?.current_language)}</strong></div>
-                        <div style={{ gridColumn: 'span 2' }}>
-                          Giọng nói: <strong style={{ color: 'var(--text-primary)' }}>{getVoiceDisplayName(devices.find(x => x.id === selectedIds[0])?.current_voice)}</strong>
-                        </div>
-                      </div>
-                    </div>
-                  )}
-
-                {/* Preset Selector */}
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                  <label style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', fontWeight: 600 }}>Chọn nhanh cấu hình mẫu (Presets)</label>
-                  <select 
-                    value={selectedPreset} 
-                    onChange={e => handlePresetChange(e.target.value)}
-                    style={{ border: '1px solid var(--primary)', background: 'rgba(99,102,241,0.05)' }}
-                  >
-                    <option value="">-- Tùy chỉnh (Custom) --</option>
-                    {/* Render DB Presets */}
-                    {presets.map(p => (
-                      <option key={p.id} value={p.id}>{p.name}</option>
-                    ))}
-                    {/* Static backups in case DB is empty */}
-                    {presets.length === 0 && (
-                      <>
-                        <option value="english_lily">Học tiếng Anh với cô Lily 👩‍🏫 (Backup)</option>
-                        <option value="vietnamese_story">Kể chuyện cổ tích tiếng Việt 📚 (Backup)</option>
-                        <option value="bilingual_tutor">Gia sư song ngữ Anh - Việt 🧠 (Backup)</option>
-                      </>
-                    )}
-                  </select>
-                </div>
-
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '16px' }}>
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                    <label style={{ fontSize: '0.85rem', color: 'var(--text-secondary)' }}>Mô hình AI</label>
-                    <select value={llmModel} onChange={e => setLlmModel(e.target.value)}>
-                      {models.map(m => <option key={m.id} value={m.id}>{m.name}</option>)}
-                    </select>
-                  </div>
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                    <label style={{ fontSize: '0.85rem', color: 'var(--text-secondary)' }}>Ngôn ngữ loa</label>
-                    <select value={language} onChange={e => {
-                      setLanguage(e.target.value);
-                      const voiceList = voices[e.target.value] || [];
-                      if (voiceList.length > 0) setTtsVoice(voiceList[0].id);
-                    }}>
-                      {languages.map(l => <option key={l.code} value={l.code}>{l.name}</option>)}
-                    </select>
-                  </div>
-                </div>
-
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                  <label style={{ fontSize: '0.85rem', color: 'var(--text-secondary)' }}>Giọng nói Assistant</label>
-                  <select value={ttsVoice} onChange={e => setTtsVoice(e.target.value)}>
-                    {(voices[language] || []).map(v => <option key={v.id} value={v.id}>{v.name}</option>)}
-                  </select>
-                </div>
-
-                {/* Advanced Options Accordion Toggle */}
-                <div style={{ textAlign: 'center', margin: '4px 0' }}>
-                  <button 
-                    type="button"
-                    onClick={() => setShowAdvancedOptions(!showAdvancedOptions)}
-                    style={{ 
-                      background: 'transparent', 
-                      color: 'var(--primary)', 
-                      fontSize: '0.85rem', 
-                      fontWeight: 600, 
-                      display: 'inline-flex', 
-                      alignItems: 'center', 
-                      gap: '6px', 
-                      textDecoration: 'underline', 
-                      cursor: 'pointer', 
-                      border: 'none',
-                      padding: '4px 8px'
-                    }}
-                  >
-                    <Sliders size={14} />
-                    {showAdvancedOptions ? 'Ẩn cấu hình nâng cao' : 'Hiện cấu hình nâng cao (Prompt, Voice, Extensions)'}
-                  </button>
-                </div>
-
-                {showAdvancedOptions && (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', animation: 'fadeIn 0.2s ease' }}>
-                    {/* Voice Settings Accordion (Horizontal Sliders) */}
-                    <div style={{ 
-                      border: '1px solid var(--border-color)', 
-                      borderRadius: '12px',
-                      overflow: 'hidden',
-                      background: 'rgba(255,255,255,0.01)'
-                    }}>
-                      <div 
-                        onClick={() => setShowVoiceSettings(!showVoiceSettings)}
-                        style={{ 
-                          padding: '12px 16px', 
-                          display: 'flex', 
-                          justifyContent: 'space-between', 
-                          alignItems: 'center', 
-                          cursor: 'pointer',
-                          background: 'rgba(255,255,255,0.03)',
-                          borderBottom: showVoiceSettings ? '1px solid var(--border-color)' : 'none'
-                        }}
-                      >
-                        <span style={{ fontSize: '0.85rem', fontWeight: 600, display: 'flex', alignItems: 'center', gap: '8px' }}>
-                          <Volume2 size={16} style={{ color: 'var(--primary)' }} /> Voice settings (Cấu hình Giọng nói)
-                        </span>
-                        {showVoiceSettings ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
-                      </div>
-
-                      {showVoiceSettings && (
-                        <div style={{ 
-                          padding: '20px', 
-                          display: 'grid', 
-                          gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))', 
-                          gap: '24px'
-                        }}>
-                          
-                          {/* Recognition speed */}
-                          <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.82rem', fontWeight: 600 }}>
-                              <Mic size={14} style={{ color: '#818cf8' }} />
-                              <span style={{ color: 'var(--text-primary)' }}>Recognition speed</span>
-                            </div>
-                            <input 
-                              type="range" 
-                              min="0" 
-                              max="2" 
-                              step="1"
-                              value={speedOptions.indexOf(asrSpeed)}
-                              onChange={e => setAsrSpeed(speedOptions[parseInt(e.target.value)])}
-                              style={{ width: '100%', height: '5px', borderRadius: '3px', cursor: 'pointer', accentColor: 'var(--primary)' }}
-                            />
-                            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.68rem', color: 'var(--text-muted)' }}>
-                              <span>Slow</span>
-                              <span>Standard</span>
-                              <span>Fast</span>
-                            </div>
-                          </div>
-
-                          {/* Reply speed */}
-                          <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.82rem', fontWeight: 600 }}>
-                              <Volume2 size={14} style={{ color: '#38bdf8' }} />
-                              <span style={{ color: 'var(--text-primary)' }}>Reply speed</span>
-                            </div>
-                            <input 
-                              type="range" 
-                              min="0" 
-                              max="2" 
-                              step="1"
-                              value={speedOptions.indexOf(ttsSpeechSpeed)}
-                              onChange={e => setTtsSpeechSpeed(speedOptions[parseInt(e.target.value)])}
-                              style={{ width: '100%', height: '5px', borderRadius: '3px', cursor: 'pointer', accentColor: 'var(--primary)' }}
-                            />
-                            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.68rem', color: 'var(--text-muted)' }}>
-                              <span>Slow</span>
-                              <span>Standard</span>
-                              <span>Fast</span>
-                            </div>
-                          </div>
-
-                          {/* Reply pitch */}
-                          <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '0.82rem', fontWeight: 600 }}>
-                              <Sliders size={14} style={{ color: '#f43f5e' }} />
-                              <span style={{ color: 'var(--text-primary)' }}>Reply pitch</span>
-                            </div>
-                            <input 
-                              type="range" 
-                              min="0" 
-                              max="2" 
-                              step="1"
-                              value={pitchOptions.indexOf(ttsPitch)}
-                              onChange={e => setTtsPitch(pitchOptions[parseInt(e.target.value)])}
-                              style={{ width: '100%', height: '5px', borderRadius: '3px', cursor: 'pointer', accentColor: 'var(--primary)' }}
-                            />
-                            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.68rem', color: 'var(--text-muted)' }}>
-                              <span>Low</span>
-                              <span>Standard</span>
-                              <span>High</span>
-                            </div>
-                          </div>
-
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Extensions Configuration */}
-                    <div style={{ 
-                      border: '1px solid var(--border-color)', 
-                      borderRadius: '12px', 
-                      padding: '16px',
-                      background: 'rgba(255,255,255,0.01)'
-                    }}>
-                      <span style={{ fontSize: '0.85rem', color: 'var(--text-secondary)', fontWeight: 600, display: 'block', marginBottom: '12px' }}>
-                        Dịch vụ mở rộng (Extensions)
-                      </span>
-                      
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-                        {/* Weather */}
-                        <label style={{ display: 'flex', alignItems: 'center', gap: '10px', fontSize: '0.85rem', cursor: 'pointer' }}>
-                          <input 
-                            type="checkbox" 
-                            checked={extensions.includes('2')} 
-                            onChange={() => handleExtensionToggle('2')}
-                            style={{ width: '16px', height: '16px' }}
-                          />
-                          <Cloud size={16} style={{ color: '#38bdf8' }} /> Thời tiết (Weather)
-                        </label>
-
-                        {/* Music */}
-                        <label style={{ display: 'flex', alignItems: 'center', gap: '10px', fontSize: '0.85rem', cursor: 'pointer' }}>
-                          <input 
-                            type="checkbox" 
-                            checked={extensions.includes('9')} 
-                            onChange={() => handleExtensionToggle('9')}
-                            style={{ width: '16px', height: '16px' }}
-                          />
-                          <MusicIcon size={16} style={{ color: '#ec4899' }} /> Âm nhạc (Music)
-                        </label>
-
-                        {/* Knowledge base */}
-                        <label style={{ display: 'flex', alignItems: 'center', gap: '10px', fontSize: '0.85rem', cursor: 'pointer' }}>
-                          <input 
-                            type="checkbox" 
-                            checked={extensions.includes('104')} 
-                            onChange={() => handleExtensionToggle('104')}
-                            style={{ width: '16px', height: '16px' }}
-                          />
-                          <BookOpen size={16} style={{ color: '#10b981' }} /> Cơ sở tri thức (Knowledge Base)
-                        </label>
-                      </div>
-                    </div>
-
-                    {/* Prompt Character */}
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                      <label style={{ fontSize: '0.85rem', color: 'var(--text-secondary)' }}>Prompt Character (System Role)</label>
-                      <textarea 
-                        rows="4" 
-                        value={characterPrompt} 
-                        onChange={e => setCharacterPrompt(e.target.value)}
-                        style={{ resize: 'vertical', width: '100%', fontSize: '0.85rem' }}
-                        required
-                      />
-                    </div>
-                  </div>
-                )}
-
-                </div>
-
-                <button type="submit" style={{ background: 'linear-gradient(to right, #10b981, #059669)', color: 'white', padding: '14px', borderRadius: '8px', fontWeight: 600, display: 'flex', justifyContent: 'center', alignItems: 'center', gap: '8px', marginTop: '10px', width: '100%' }}>
-                  <FileText size={18} /> Đổ cấu hình xuống Loa
-                </button>
-                </fieldset>
-              </form>
+              <BulkConfigEditor selectedDevices={devices.filter(device => selectedSet.has(device.id))}
+                models={models} languages={languages} voices={voices} presets={presets}
+                busy={isApplyingConfig || devicesLoading || !!devicesError} onSubmit={handleApplyConfig}
+                onRequestVoices={() => setVoicesRequested(true)} presetsLoading={presetsLoading}
+                presetsError={presetsError} onRetryPresets={() => fetchPresets('summary')} />
             )}
           </div>
         </div>

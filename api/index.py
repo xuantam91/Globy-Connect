@@ -1,10 +1,11 @@
 from fastapi import FastAPI, Depends, HTTPException, Query, UploadFile, File, BackgroundTasks, Response
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy.orm import Session, joinedload, load_only
 from sqlalchemy import select, func
 import zipfile
 import xml.etree.ElementTree as ET
 import io
+import time
 
 def parse_xlsx_built_in(file_content):
     try:
@@ -42,16 +43,16 @@ from typing import List, Optional
 import json
 from pydantic import BaseModel
 
-from api.app.core.database import Base, engine, get_db
+from api.app.core.database import engine, get_db
 from api.app.models import Device, XiaozhiAccount, Preset, SystemSetting
 from api.app.services.xiaozhi_service import XiaozhiService
 
-from api.app.preset_ordering import migrate_preset_source, ordered_presets, append_preset, group_key
+from api.app.preset_ordering import ordered_presets, append_preset, group_key
 from api.app.preset_catalog import catalog_summaries, refresh_catalog, serialize_preset, match_device_preset
 
-# Upgrade existing SQLite/PostgreSQL tables before querying the new column.
-migrate_preset_source(engine)
-Base.metadata.create_all(bind=engine)
+from api.app.database_setup import initialize_database
+from api.app.device_summary import get_match_index, serialize_summary
+from api.app.device_patch import DeviceConfigPatch, patch_device_config, resolve_target, read_current_config, FIELDS
 
 app = FastAPI(title="Xiaozhi Lite Connect API")
 
@@ -63,73 +64,54 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-@app.on_event("startup")
-def seed_database():
-    db = next(get_db())
-    try:
-        # Migrate existing presets and devices with 'normal' asr_speed to 'slow'
-        db.execute(
-            Preset.__table__.update()
-            .where(Preset.asr_speed == "normal")
-            .values(asr_speed="slow")
-        )
-        db.execute(
-            Device.__table__.update()
-            .where(Device.asr_speed == "normal")
-            .values(asr_speed="slow")
-        )
-        db.commit()
+def seed_database(db):
+    preset_count = db.scalar(select(func.count(Preset.id)))
+    if preset_count == 0:
+        default_presets = [
+            Preset(
+                name="Học tiếng Anh với Lily",
+                description="Lily - Trợ lý giúp bé học và luyện giao tiếp tiếng Anh tự nhiên.",
+                llm_model="qwen",
+                language="en",
+                tts_voice="zh_female_mengyatou_mars_bigtts",
+                tts_speech_speed="normal",
+                asr_speed="slow",
+                tts_pitch=0,
+                mcp_endpoints_json='["2", "104"]',
+                character_prompt="You are Lily, a kind and patient English teacher for children. Help children learn English in a fun way.",
+                is_public=True
+            ),
+            Preset(
+                name="Kể chuyện cùng Thỏ Ngọc",
+                description="Thỏ Ngọc - Giọng nói ấm áp chuyên kể truyện cổ tích và bài học đạo đức.",
+                llm_model="deepseek",
+                language="vi",
+                tts_voice="vi-VN-HoaiMyNeural",
+                tts_speech_speed="normal",
+                asr_speed="slow",
+                tts_pitch=0,
+                mcp_endpoints_json='["2", "104"]',
+                character_prompt="Bạn là Thỏ Ngọc, người bạn kể chuyện cổ tích cực kỳ truyền cảm, ấm áp cho trẻ em Việt Nam.",
+                is_public=True
+            ),
+            Preset(
+                name="Gia sư Toán Cú Thông Thái",
+                description="Cú Thông Thái - Giúp trẻ giải các bài toán tư duy đố vui sinh động.",
+                llm_model="qwen",
+                language="vi",
+                tts_voice="vi-VN-NamMinhNeural",
+                tts_speech_speed="normal",
+                asr_speed="slow",
+                tts_pitch=0,
+                mcp_endpoints_json='["2", "104"]',
+                character_prompt="Bạn là gia sư toán học Cú Thông Thái. Hãy kiên nhẫn giảng giải các phép tính đố vui tiểu học cho trẻ.",
+                is_public=True
+            )
+        ]
+        db.add_all(default_presets)
+        print("Successfully seeded default presets!")
 
-        preset_count = db.scalar(select(func.count(Preset.id)))
-        if preset_count == 0:
-            default_presets = [
-                Preset(
-                    name="Học tiếng Anh với Lily",
-                    description="Lily - Trợ lý giúp bé học và luyện giao tiếp tiếng Anh tự nhiên.",
-                    llm_model="qwen",
-                    language="en",
-                    tts_voice="zh_female_mengyatou_mars_bigtts",
-                    tts_speech_speed="normal",
-                    asr_speed="slow",
-                    tts_pitch=0,
-                    mcp_endpoints_json='["2", "104"]',
-                    character_prompt="You are Lily, a kind and patient English teacher for children. Help children learn English in a fun way.",
-                    is_public=True
-                ),
-                Preset(
-                    name="Kể chuyện cùng Thỏ Ngọc",
-                    description="Thỏ Ngọc - Giọng nói ấm áp chuyên kể truyện cổ tích và bài học đạo đức.",
-                    llm_model="deepseek",
-                    language="vi",
-                    tts_voice="vi-VN-HoaiMyNeural",
-                    tts_speech_speed="normal",
-                    asr_speed="slow",
-                    tts_pitch=0,
-                    mcp_endpoints_json='["2", "104"]',
-                    character_prompt="Bạn là Thỏ Ngọc, người bạn kể chuyện cổ tích cực kỳ truyền cảm, ấm áp cho trẻ em Việt Nam.",
-                    is_public=True
-                ),
-                Preset(
-                    name="Gia sư Toán Cú Thông Thái",
-                    description="Cú Thông Thái - Giúp trẻ giải các bài toán tư duy đố vui sinh động.",
-                    llm_model="qwen",
-                    language="vi",
-                    tts_voice="vi-VN-NamMinhNeural",
-                    tts_speech_speed="normal",
-                    asr_speed="slow",
-                    tts_pitch=0,
-                    mcp_endpoints_json='["2", "104"]',
-                    character_prompt="Bạn là gia sư toán học Cú Thông Thái. Hãy kiên nhẫn giảng giải các phép tính đố vui tiểu học cho trẻ.",
-                    is_public=True
-                )
-            ]
-            db.add_all(default_presets)
-            db.commit()
-            print("Successfully seeded default presets!")
-    except Exception as e:
-        print(f"Error seeding database: {e}")
-    finally:
-        db.close()
+initialize_database(engine, seed_database)
 
 # Pydantic schemas
 class AccountCreate(BaseModel):
@@ -399,8 +381,22 @@ def delete_device(device_id: int, db: Session = Depends(get_db)):
 
 # Devices API
 @app.get("/api/devices")
-def get_devices(db: Session = Depends(get_db)):
-    devices = db.scalars(select(Device).options(joinedload(Device.account).load_only(XiaozhiAccount.id, XiaozhiAccount.label)).order_by(Device.name)).all()
+def get_devices(response: Response, view: str = "full", db: Session = Depends(get_db)):
+    started = time.perf_counter()
+    response.headers["Cache-Control"] = "no-store"
+    index = get_match_index(db) if view == "summary" else None
+    indexed = time.perf_counter()
+    query = select(Device).options(joinedload(Device.account).load_only(XiaozhiAccount.id, XiaozhiAccount.label)).order_by(Device.name)
+    if view == "summary":
+        query = query.options(load_only(Device.id, Device.external_id, Device.name, Device.status,
+            Device.mac_address, Device.board_name, Device.current_language, Device.current_voice,
+            Device.llm_model, Device.account_id, Device.is_auth, Device.app_version, Device.ai_prompt_template))
+    devices = db.scalars(query).all()
+    queried = time.perf_counter()
+    if view == "summary":
+        data = [serialize_summary(device, index) for device in devices]
+        response.headers["Server-Timing"] = f"preset_index;dur={(indexed-started)*1000:.1f}, devices_db;dur={(queried-indexed)*1000:.1f}, prepare;dur={(time.perf_counter()-queried)*1000:.1f}"
+        return {"success": True, "data": data}
     # Check if empty, auto-create mock devices for first-time use
     if not devices:
         # Simple check, if no accounts exists, create a default mock account to run demo
@@ -445,6 +441,34 @@ def get_devices(db: Session = Depends(get_db)):
             for d in devices
         ]
     }
+
+
+@app.get("/api/devices/{device_id}/detail")
+async def get_device_detail(device_id: int, response: Response, live: bool = False, db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    device = db.get(Device, device_id)
+    if not device:
+        raise HTTPException(status_code=404, detail="Device not found")
+    if live:
+        import httpx
+        try:
+            account, agent_id = await resolve_target(db, device)
+            if account.bearer_token.startswith("mock"):
+                raise ValueError("Thiết bị demo không có cấu hình cloud trực tiếp.")
+            async with httpx.AsyncClient(timeout=20.0) as client:
+                current, _, _ = await read_current_config(db, device, client, account, agent_id)
+            missing = sorted((set(FIELDS) | {"memory_type", "knowledge_base_ids"}) - set(current))
+            return {"success": True, "data": {"config": {k: v for k, v in current.items() if k in FIELDS},
+                    "preservation_ready": not missing, "missing_fields": missing}}
+        except Exception as error:
+            raise HTTPException(status_code=502, detail=str(error))
+    return {"success": True, "data": {
+        "id": device.id, "llm_model": device.llm_model, "current_language": device.current_language,
+        "current_voice": device.current_voice, "ai_prompt_template": device.ai_prompt_template,
+        "asr_speed": device.asr_speed, "tts_speech_speed": device.tts_speech_speed,
+        "tts_pitch": device.tts_pitch,
+        "mcp_endpoints": json.loads(device.mcp_endpoints_json) if device.mcp_endpoints_json else [],
+    }}
 
 
 @app.get("/api/devices/by-mac")
@@ -492,6 +516,22 @@ async def sync_devices(db: Session = Depends(get_db)):
     service = XiaozhiService(db)
     count = await service.sync_all_accounts()
     return {"success": True, "records_fetched": count}
+
+@app.patch("/api/devices/config")
+async def patch_bulk_config(cfg: DeviceConfigPatch, db: Session = Depends(get_db)):
+    changes = cfg.changes.model_dump(exclude_unset=True)
+    results = []
+    for device_id in dict.fromkeys(cfg.device_ids):
+        device = db.get(Device, device_id)
+        if not device:
+            results.append({"id": device_id, "success": False, "message": "Device not found"})
+            continue
+        ok, message = await patch_device_config(db, device, changes)
+        results.append({"id": device_id, "success": ok, "message": message})
+    updated = sum(result["success"] for result in results)
+    return {"success": updated > 0, "updated_count": updated, "results": results,
+            "message": next((r["message"] for r in results if not r["success"]), None)}
+
 
 @app.post("/api/devices/config")
 async def apply_bulk_config(cfg: BulkConfigApply, db: Session = Depends(get_db)):

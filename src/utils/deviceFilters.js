@@ -35,9 +35,9 @@ export function prepareDeviceRows(devices, presets) {
     { key: 'backup:story', name: 'Truyện cổ tích', language: 'vi', voice: 'Vietnamese_kindhearted_girl' },
   ];
   return devices.map(device => {
-    let presetInfo;
-    if (!device.current_voice && !device.ai_prompt_template) presetInfo = { key: 'default', name: 'Default' };
-    else {
+    let presetInfo = device.presetInfo;
+    if (!presetInfo && !device.current_voice && !device.ai_prompt_template) presetInfo = { key: 'default', name: 'Default' };
+    else if (!presetInfo) {
       presetInfo = index.get(signature(device.current_language, device.current_voice, device.llm_model, device.ai_prompt_template));
       if (!presetInfo) {
         const backup = backups.find(p => p.language === device.current_language

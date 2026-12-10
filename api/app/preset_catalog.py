@@ -7,6 +7,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from api.app.models import SystemSetting
 from api.app.preset_ordering import ordered_presets
+from api.app.device_summary import publish_match_index
 
 CATALOG_KEY = "qr_preset_catalog_v1"
 
@@ -53,6 +54,7 @@ def refresh_catalog(db):
     rows = build_summaries(db)
     db.execute(update(SystemSetting).where(SystemSetting.key == CATALOG_KEY)
                .values(value=json.dumps(rows, ensure_ascii=False)))
+    publish_match_index(db)
     return rows
 
 
