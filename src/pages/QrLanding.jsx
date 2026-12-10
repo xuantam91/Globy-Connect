@@ -3,7 +3,7 @@ import { useParams, useSearchParams, useNavigate } from 'react-router-dom';
 import { Globe, Mic, CheckCircle, RefreshCw, Cpu, Volume2, Sliders, Sun, Moon, ArrowLeft, Heart, Home, Sparkles, AlertTriangle } from 'lucide-react';
 
 import { groupPresets } from '../utils/presets';
-import { requestJson } from '../utils/request';
+import { requestJson, QR_LOAD_OPTIONS } from '../utils/request';
 import { QrLoadingNotice, QrLoadError } from '../components/QrLoading';
 
 export default function QrLanding() {
@@ -19,6 +19,7 @@ export default function QrLanding() {
   });
   const [deviceInfo, setDeviceInfo] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [connectionSlow, setConnectionSlow] = useState(false);
   const [applying, setApplying] = useState(false);
   const [success, setSuccess] = useState(false);
 
@@ -67,6 +68,15 @@ export default function QrLanding() {
     zh: [{ id: 'zh_female_wanwanxiaohe_moon_bigtts', name: '湾湾小何 (Nữ)' }, { id: 'zh_female_linjianvhai_moon_bigtts', name: '邻家女孩 (Nữ)' }],
     ja: [{ id: 'ja_female_1_v1', name: 'Sakura (Nữ)' }, { id: 'ja_male_1_v1', name: 'Kenji (Nam)' }]
   });
+
+  const isConnecting = loading || presetsLoading;
+
+  useEffect(() => {
+    setConnectionSlow(false);
+    if (!isConnecting) return;
+    const timer = setTimeout(() => setConnectionSlow(true), 8000);
+    return () => clearTimeout(timer);
+  }, [isConnecting]);
 
   useEffect(() => {
     if (selectedTemplate !== 'custom' || voicesLoaded) return;
@@ -157,7 +167,7 @@ export default function QrLanding() {
     setDeviceError('');
     try {
       if (!mac) throw new Error('Thiếu mã thiết bị trong đường dẫn QR.');
-      const data = await requestJson(`/api/devices/by-mac?mac=${encodeURIComponent(mac)}&include_preset=true`, { signal });
+      const data = await requestJson(`/api/devices/by-mac?mac=${encodeURIComponent(mac)}&include_preset=true`, { ...QR_LOAD_OPTIONS, signal });
       if (!signal?.aborted) setDeviceInfo(data.data);
     } catch (error) {
       if (!signal?.aborted) setDeviceError(error.message);
@@ -170,7 +180,7 @@ export default function QrLanding() {
     setPresetsLoading(true);
     setPresetsError('');
     try {
-      const data = await requestJson('/api/presets?view=summary', { signal });
+      const data = await requestJson('/api/presets?view=summary', { ...QR_LOAD_OPTIONS, signal });
       if (signal?.aborted) return;
       setPresets(data.data);
       setSelectedTemplate(selected => selected === 'custom' || data.data.some(p => String(p.id) === String(selected))
@@ -356,7 +366,7 @@ export default function QrLanding() {
   };
 
   // --- RENDER ---
-  if (!applying && !success && (loading || presetsLoading)) {
+  if (!applying && !success && isConnecting) {
     return (
       <div className="qr-connecting" role="status" aria-label="Đang kết nối đến loa" style={{ ...s.page, justifyContent: 'center', alignItems: 'center', padding: '32px', textAlign: 'center' }}>
         <style>{`
@@ -403,7 +413,9 @@ export default function QrLanding() {
         </div>
 
         <h3 style={{ fontSize: '1.2rem', fontWeight: 800, marginBottom: '8px' }}>Đang Tìm Kiếm Thiết Bị...</h3>
-        <p style={{ color: 'var(--text-secondary)', fontSize: '0.85rem' }}>Đang thiết lập kênh truyền kết nối đến loa.</p>
+        <p style={{ color: 'var(--text-secondary)', fontSize: '0.85rem' }}>
+          {connectionSlow ? 'Kết nối lần đầu có thể mất thêm thời gian. Vui lòng giữ trang mở.' : 'Đang thiết lập kênh truyền kết nối đến loa.'}
+        </p>
       </div>
     );
   }

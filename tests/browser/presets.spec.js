@@ -14,7 +14,10 @@ async function setup(page) {
     const reply = (data, status = 200) => route.fulfill({ status, json: data });
     if (path === '/api/presets' && req.method() === 'GET') {
       await store.catalogGate;
-      if (store.failCatalog) return reply({ detail: 'Không tải được danh sách cấu hình' }, 503);
+      if (store.failCatalog || store.failCatalogAttempts > 0) {
+        store.failCatalogAttempts = Math.max(0, (store.failCatalogAttempts || 0) - 1);
+        return reply({ detail: 'Không tải được danh sách cấu hình' }, 503);
+      }
       const summary = new URL(req.url()).searchParams.get('view') === 'summary';
       return reply({ success: true, data: summary ? store.rows.map(p => Object.fromEntries(Object.entries(p).filter(([key]) => !['character', 'tts_speech_speed', 'asr_speed', 'tts_pitch', 'mcp_endpoints'].includes(key)))) : store.rows });
     }
@@ -51,7 +54,10 @@ async function setup(page) {
     }
     if (path.startsWith('/api/devices/by-mac')) {
       await store.deviceGate;
-      if (store.failDevice) return reply({ detail: 'Không tải được thông tin loa' }, 503);
+      if (store.failDevice || store.failDeviceAttempts > 0) {
+        store.failDeviceAttempts = Math.max(0, (store.failDeviceAttempts || 0) - 1);
+        return reply({ detail: 'Không tải được thông tin loa' }, 503);
+      }
       return reply({ success: true, data: { name: 'Test speaker', mac_address: 'aa:bb:cc:dd:ee:ff', current_language: 'en', current_voice: store.rows[0].tts_voice, ai_prompt_template: store.rows[0].character, current_preset: store.rows[0] } });
     }
     if (path === '/api/settings') return reply({ success: true, data: {} });
@@ -276,3 +282,38 @@ test('QR connection animation respects reduced motion and a missing MAC cannot b
   await expect(page.locator('[data-preset-group]')).toHaveCount(3);
   await expect(page.getByRole('button', { name: /Áp dụng cấu hình/ })).toBeDisabled();
 });
+
+test('first-time QR connection can exceed 15 seconds without showing Try again', async ({ page }) => {
+  const store = await setup(page);
+  let releaseDevice;
+  store.deviceGate = new Promise(resolve => { releaseDevice = resolve; });
+  await page.clock.install();
+  await page.goto('/role?mac=aabbccddeeff');
+  await expect(page.getByRole('status', { name: 'Đang kết nối đến loa', exact: true })).toBeVisible();
+  await page.clock.runFor(100);
+  const initialDeviceRequests = store.requests.filter(r => r.path === '/api/devices/by-mac').length;
+  await page.clock.runFor(16000);
+  await expect(page.getByText('Kết nối lần đầu có thể mất thêm thời gian. Vui lòng giữ trang mở.', { exact: true })).toBeVisible();
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  expect(store.requests.filter(r => r.path === '/api/devices/by-mac')).toHaveLength(initialDeviceRequests);
+  releaseDevice();
+  await expect(page.locator('[data-preset-group]')).toHaveCount(3);
+  await expect(page.getByRole('button', { name: /Áp dụng cấu hình/ })).toBeEnabled();
+  expect(store.writes).toHaveLength(0);
+  expect(store.errors).toEqual([]);
+});
+
+for (const section of ['catalog', 'device']) {
+  test(`QR automatically recovers from one temporary ${section} failure`, async ({ page }) => {
+    const store = await setup(page);
+    store[section === 'catalog' ? 'failCatalogAttempts' : 'failDeviceAttempts'] = 1;
+    await page.goto('/role?mac=aabbccddeeff');
+    await expect(page.locator('[data-preset-group]')).toHaveCount(3);
+    await expect(page.getByRole('button', { name: /Áp dụng cấu hình/ })).toBeEnabled();
+    await expect(page.getByRole('alert')).toHaveCount(0);
+    const path = section === 'catalog' ? '/api/presets' : '/api/devices/by-mac';
+    expect(store.requests.filter(r => r.path === path)).toHaveLength(2);
+    expect(store.writes).toHaveLength(0);
+    expect(store.errors).toEqual([]);
+  });
+}
