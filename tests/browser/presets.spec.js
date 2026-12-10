@@ -173,7 +173,7 @@ test('copy preserves a legacy voice when switching to another language', async (
   expect(store.writes[0].body.tts_voice).toBe('legacy_custom_voice');
 });
 
-test('QR shows its shell and skeletons before APIs; catalog loads independently of device', async ({ page }, testInfo) => {
+test('QR shows the original connection screen until both APIs finish, without skeletons', async ({ page }, testInfo) => {
   const store = await setup(page);
   let releaseDevice, releaseCatalog;
   store.deviceGate = new Promise(resolve => { releaseDevice = resolve; });
@@ -182,16 +182,20 @@ test('QR shows its shell and skeletons before APIs; catalog loads independently 
   page.on('request', request => assets.push(request.url()));
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto('/role?mac=aabbccddeeff');
-  await expect(page.getByText('Thiết lập cấu hình AI', { exact: true })).toBeVisible();
-  await expect(page.getByRole('status', { name: 'Đang tải thông tin loa', exact: true })).toBeVisible();
-  await expect(page.getByRole('status', { name: 'Đang tải danh sách cấu hình', exact: true })).toBeVisible();
+  const connecting = page.getByRole('status', { name: 'Đang kết nối đến loa', exact: true });
+  await expect(connecting).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Đang Tìm Kiếm Thiết Bị...' })).toBeVisible();
+  await expect(page.locator('[class*="qr-skeleton"]')).toHaveCount(0);
   const apply = page.getByRole('button', { name: /Áp dụng cấu hình/ });
-  await expect(apply).toBeDisabled();
-  await page.screenshot({ path: testInfo.outputPath('qr-skeleton-mobile.png'), fullPage: true });
+  await expect(apply).toHaveCount(0);
+  await page.screenshot({ path: testInfo.outputPath('qr-connecting-mobile.png'), fullPage: true });
   releaseCatalog();
-  await expect(page.locator('[data-preset-group]')).toHaveCount(3);
-  await expect(apply).toBeDisabled();
+  await expect(connecting).toBeVisible();
+  await expect(page.locator('[data-preset-group]')).toHaveCount(0);
+  await expect(apply).toHaveCount(0);
   releaseDevice();
+  await expect(connecting).toHaveCount(0);
+  await expect(page.locator('[data-preset-group]')).toHaveCount(3);
   await expect(page.getByText('Test speaker', { exact: true })).toBeVisible();
   await expect(apply).toBeEnabled();
   expect(store.requests.some(r => r.path === '/api/voices' || r.path.endsWith('/detail'))).toBe(false);
@@ -199,15 +203,15 @@ test('QR shows its shell and skeletons before APIs; catalog loads independently 
   expect(store.errors).toEqual([]);
 });
 
-test('device can finish before catalog without enabling Apply prematurely', async ({ page }) => {
+test('device finishing first keeps the connection screen until catalog is ready', async ({ page }) => {
   const store = await setup(page);
   let releaseCatalog;
   store.catalogGate = new Promise(resolve => { releaseCatalog = resolve; });
   await page.goto('/role?mac=aabbccddeeff');
-  await expect(page.getByText('Test speaker', { exact: true })).toBeVisible();
-  await expect(page.getByRole('status', { name: 'Đang tải danh sách cấu hình', exact: true })).toBeVisible();
-  await expect(page.getByRole('button', { name: /Áp dụng cấu hình/ })).toBeDisabled();
+  await expect(page.getByRole('status', { name: 'Đang kết nối đến loa', exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: /Áp dụng cấu hình/ })).toHaveCount(0);
   releaseCatalog();
+  await expect(page.getByText('Test speaker', { exact: true })).toBeVisible();
   await expect(page.getByRole('button', { name: /Áp dụng cấu hình/ })).toBeEnabled();
 });
 
@@ -258,16 +262,17 @@ for (const section of ['catalog', 'device', 'detail']) {
   });
 }
 
-test('QR without MAC reports an error and skeleton respects reduced motion', async ({ page }) => {
+test('QR connection animation respects reduced motion and a missing MAC cannot be applied', async ({ page }) => {
   const store = await setup(page);
   await page.emulateMedia({ reducedMotion: 'reduce' });
   let releaseCatalog;
   store.catalogGate = new Promise(resolve => { releaseCatalog = resolve; });
   await page.goto('/role');
-  await expect(page.getByRole('alert')).toContainText('Thiếu mã thiết bị');
-  await expect(page.locator('.qr-skeleton-line').first()).toHaveCSS('animation-name', 'none');
-  await expect(page.getByRole('button', { name: /Áp dụng cấu hình/ })).toBeDisabled();
+  await expect(page.getByRole('status', { name: 'Đang kết nối đến loa', exact: true })).toBeVisible();
+  await expect(page.locator('.qr-connecting [style*="sonarWave"]').first()).toHaveCSS('animation-name', 'none');
+  await expect(page.getByRole('button', { name: /Áp dụng cấu hình/ })).toHaveCount(0);
   releaseCatalog();
+  await expect(page.getByRole('alert')).toContainText('Thiếu mã thiết bị');
   await expect(page.locator('[data-preset-group]')).toHaveCount(3);
   await expect(page.getByRole('button', { name: /Áp dụng cấu hình/ })).toBeDisabled();
 });

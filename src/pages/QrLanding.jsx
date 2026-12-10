@@ -4,7 +4,7 @@ import { Globe, Mic, CheckCircle, RefreshCw, Cpu, Volume2, Sliders, Sun, Moon, A
 
 import { groupPresets } from '../utils/presets';
 import { requestJson } from '../utils/request';
-import { QrSkeleton, QrLoadError } from '../components/QrLoading';
+import { QrLoadingNotice, QrLoadError } from '../components/QrLoading';
 
 export default function QrLanding() {
   const navigate = useNavigate();
@@ -356,6 +356,58 @@ export default function QrLanding() {
   };
 
   // --- RENDER ---
+  if (!applying && !success && (loading || presetsLoading)) {
+    return (
+      <div className="qr-connecting" role="status" aria-label="Đang kết nối đến loa" style={{ ...s.page, justifyContent: 'center', alignItems: 'center', padding: '32px', textAlign: 'center' }}>
+        <style>{`
+          @keyframes sonarWave {
+            0% { transform: scale(0.8); opacity: 0.8; }
+            100% { transform: scale(2.2); opacity: 0; }
+          }
+          @keyframes iconPulse {
+            0%, 100% { transform: scale(1); }
+            50% { transform: scale(1.15); }
+          }
+        `}</style>
+
+        <div style={{ position: 'relative', width: '100px', height: '100px', display: 'flex', alignItems: 'center', justifyContent: 'center', marginBottom: '28px', margin: '0 auto 28px' }}>
+          {/* Sonar waves pulsing outward */}
+          <div style={{
+            position: 'absolute', width: '100%', height: '100%',
+            border: '2px solid var(--primary)',
+            borderRadius: '50%',
+            animation: 'sonarWave 2.4s infinite cubic-bezier(0.215, 0.610, 0.355, 1)'
+          }}></div>
+          <div style={{
+            position: 'absolute', width: '100%', height: '100%',
+            border: '2px solid #10b981',
+            borderRadius: '50%',
+            animation: 'sonarWave 2.4s infinite cubic-bezier(0.215, 0.610, 0.355, 1)',
+            animationDelay: '1.2s'
+          }}></div>
+
+          {/* Center glowing speaker core */}
+          <div style={{
+            width: '56px', height: '56px',
+            background: 'linear-gradient(135deg, var(--primary), #10b981)',
+            borderRadius: '50%',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            zIndex: 2,
+            boxShadow: '0 4px 20px rgba(99,102,241,0.4)',
+            animation: 'iconPulse 1.8s infinite ease-in-out'
+          }}>
+            <Volume2 size={24} style={{ color: 'white' }} />
+          </div>
+        </div>
+
+        <h3 style={{ fontSize: '1.2rem', fontWeight: 800, marginBottom: '8px' }}>Đang Tìm Kiếm Thiết Bị...</h3>
+        <p style={{ color: 'var(--text-secondary)', fontSize: '0.85rem' }}>Đang thiết lập kênh truyền kết nối đến loa.</p>
+      </div>
+    );
+  }
+
   if (applying) {
     return (
       <div className="animated-fade-in" style={{ ...s.page, justifyContent: 'center', alignItems: 'center', padding: '32px', textAlign: 'center' }}>
@@ -574,10 +626,10 @@ export default function QrLanding() {
       </div>
 
       {/* Device info bar */}
-      <div style={s.deviceBar} aria-busy={loading}>
+      <div style={s.deviceBar}>
         <div>
           <div style={{ fontSize: '0.65rem', color: 'var(--text-muted)', textTransform: 'uppercase', fontWeight: 600, marginBottom: '2px' }}>Tên thiết bị</div>
-          <div style={s.deviceName}>{loading ? <QrSkeleton compact label="Đang tải thông tin loa" /> : deviceInfo?.name || 'Chưa có thông tin loa'}</div>
+          <div style={s.deviceName}>{deviceInfo?.name || 'Chưa có thông tin loa'}</div>
         </div>
         <span style={s.macLabel} title={`Full MAC: ${mac}`}>
           {mac ? (mac.length > 6 ? `...${mac.replace(/[:-\s]/g, '').slice(-4).toLowerCase()}` : mac) : ''}
@@ -585,7 +637,6 @@ export default function QrLanding() {
       </div>
 
       {deviceError && <QrLoadError message={deviceError} onRetry={() => fetchDeviceStatus()} />}
-      {loading && <div style={{ margin: '0 16px 10px', padding: '6px 14px' }}><QrSkeleton compact label="Đang tải cấu hình đang dùng" /></div>}
 
       {/* Current Configuration Card */}
       {deviceInfo && (
@@ -623,7 +674,6 @@ export default function QrLanding() {
         <>
           <div style={s.sectionTitle}>Chọn chế độ:</div>
           <div style={s.scrollArea} aria-busy={presetsLoading}>
-            {presetsLoading && <QrSkeleton cards={3} label="Đang tải danh sách cấu hình" />}
             {presetsError && <QrLoadError message={presetsError} onRetry={() => fetchPresets()} />}
             {!presetsLoading && !presetsError && groups.length === 0 && <p role="status">Chưa có cấu hình mẫu.</p>}
             {!presetsLoading && !presetsError && groups.map((group) => {
@@ -693,7 +743,7 @@ export default function QrLanding() {
       ) : (
         /* ADVANCED CUSTOM FORM */
         <div style={{ ...s.scrollArea, padding: '12px 16px' }} aria-busy={detailLoading}>
-          {detailLoading && <QrSkeleton label="Đang tải cấu hình chi tiết" />}
+          {detailLoading && <QrLoadingNotice label="Đang tải cấu hình chi tiết" />}
           {detailError && <QrLoadError message={detailError} onRetry={() => setDetailRetry(value => value + 1)} />}
           {voicesLoading && <p role="status" style={{ fontSize: '0.75rem' }}>Đang cập nhật danh sách giọng…</p>}
           {voicesError && <QrLoadError message={voicesError} onRetry={() => setVoicesRetry(value => value + 1)} />}
