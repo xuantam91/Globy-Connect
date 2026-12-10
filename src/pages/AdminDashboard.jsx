@@ -1821,7 +1821,7 @@ export default function AdminDashboard() {
         </div>
       ) : (
         /* MAIN DASHBOARD & BULK CONFIG TAB */
-        <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 7fr) minmax(0, 5fr)', gap: '32px' }}>
+        <div style={{ display: 'grid', gridTemplateColumns: '7fr 5fr', gap: '32px' }}>
           
           {/* LEFT: Devices List */}
           <div className="glass-panel" style={{ padding: '24px', display: 'flex', flexDirection: 'column', height: '680px', justifyContent: 'space-between' }}>
